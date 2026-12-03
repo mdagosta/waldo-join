@@ -1,0 +1,3 @@
+# The relay spike's stand-in run: only its identities matter to the relay.
+identities:
+  alice: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFV5Dxl34xnBjL/OY5hFqNwlTKZFXJUnosg+aXSuviFi
