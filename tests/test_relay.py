@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -82,11 +83,11 @@ class World(unittest.TestCase):
         self.relay.public = self.url.rstrip("/")
 
     # The organizer pushes a run file straight to the runs repo; returns the new tip.
-    def add_run(self, name, keys):
+    def add_run(self, name, keys, extra=""):
         seed = os.path.join(self.tmp, "seed")
         os.makedirs(os.path.join(seed, "runs", name), exist_ok=True)
         with open(os.path.join(seed, "runs", name, "run.yaml"), "w") as file:
-            file.write(f"join:\n  name: {name}\n  identities:\n")
+            file.write(f"join:\n  name: {name}\n{extra}  identities:\n")
             for identity, key in keys.items():
                 with open(key + ".pub") as public:
                     file.write(f"    {identity}:\n      key: {' '.join(public.read().split()[:2])}\n")
@@ -353,18 +354,15 @@ class RelayTest(World):
         self.assertIn(b" 400 ", stalled.recv(100))
 
     def test_409_commits_early_at_most_every_few_seconds(self):
-        def lose(slot):
-            path, text = claim("bob", slot=slot)
-            self.assertEqual(self.submit(path, text, sign(text, self.keys["bob"]), ["bob <bob@waldo.invalid>"])[0], 409)
+        self.relay.rush = 0.5
         for slot in ("u00-1", "u01-1"):
             path, text = claim("alice", slot=slot)
             self.assertEqual(self.submit(path, text, sign(text, self.keys["alice"]))[0], 201)
-            lose(slot)
-        self.assertIsNotNone(self.landed(f"{ROUND}/claims/u00-1.yaml"), "the first 409 commits the queue")
-        self.assertIsNone(self.landed(path), "a second 409 right after waits")
-        self.clock += relay.RUSH
-        lose("u01-1")
-        self.assertIsNotNone(self.landed(path))
+            path, text = claim("bob", slot=slot)
+            began = time.monotonic()
+            self.assertEqual(self.submit(path, text, sign(text, self.keys["bob"]), ["bob <bob@waldo.invalid>"])[0], 409)
+            self.assertIsNotNone(self.landed(path), "a 409 answers once the record holding the path is in git")
+        self.assertGreaterEqual(time.monotonic() - began, 0.5, "the second, right after a commit, waited out the rest")
 
 
 if __name__ == "__main__":

@@ -3,9 +3,7 @@
 # requires-python = ">=3.11"
 # dependencies = ["pyjwt[crypto]==2.10.1", "pyyaml==6.0.2"]
 # ///
-# Takes signed waldo join records over HTTP, checks them the way join's readers do, queues them,
-# and commits them to a runs repo in batches: as a GitHub App, or by git push for tests.
-# It also answers for a series of runs (segments) and keeps their packages (ADR 0003).
+# Takes signed waldo join records over HTTP and commits them to a runs repo in batches; serves segments and packages (ADRs 0001-0003).
 
 import argparse
 import base64
@@ -28,7 +26,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import yaml
 
 API = "https://api.github.com"
-NAMESPACE = "waldo-join"  # join's SigningNamespace
+NAMESPACE = "waldo-join"
 PACKAGE_NAMESPACE = "waldo-join-package"
 RUN_DIR = re.compile(r"runs/[a-z0-9][a-z0-9._-]{0,63}")
 SERIES = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
@@ -37,7 +35,7 @@ RECORD = re.compile(r"^runs/([a-z0-9][a-z0-9._-]{0,63})/rounds/round-([0-9]{4})/
 KINDS = {"claims": "waldo-join-claim", "submissions": "waldo-join-submission", "merges": "waldo-join-merge"}
 MAX_BODY = 1 << 20
 NOT_A_RECORD = "not a record path: runs/<run>/rounds/round-NNNN/{claims,submissions,merges}/<name>.yaml"
-RUSH = 10  # seconds a 409 waits after the last commit before it commits the queue early
+RUSH = 10  # seconds from one commit to a 409's early one; a 409 sooner waits out the rest
 SIGNOFF = re.compile(r"^(.+) <[^<>\s]+>$")
 
 
@@ -64,7 +62,6 @@ class GitHub:
         except ValueError:
             return status, raw.decode(errors="replace")
 
-    # A token for this one repository with contents:write only, renewed 5 minutes before it expires.
     def installation_token(self):
         if self.token and time.time() < self.expires - 300:
             return self.token
@@ -79,7 +76,6 @@ class GitHub:
         self.expires = datetime.datetime.fromisoformat(body["expires_at"].replace("Z", "+00:00")).timestamp()
         return self.token
 
-    # One commit holding every file, made by the App: GitHub signs it and credits <app>[bot].
     def commit(self, files, message):
         for attempt in range(3):
             status, ref = self.call("GET", f"/repos/{self.repo}/git/ref/heads/{self.branch}")
@@ -104,7 +100,6 @@ class GitHub:
         raise RuntimeError("the branch kept moving; gave up after 3 tries")
 
 
-# The relay's own clone of the runs repo: it reads from it, and commits by pushing when there's no App.
 class Clone:
     def __init__(self, url, directory, branch):
         self.url, self.directory, self.branch = url, directory, branch
@@ -143,7 +138,7 @@ class Clone:
                 self.git("push", "-q", "origin", f"{made}:refs/heads/{self.branch}")
                 return made
             except subprocess.CalledProcessError:
-                continue  # the branch moved under us; build on the new tip
+                continue
         raise RuntimeError("the branch kept moving; gave up after 3 tries")
 
 
@@ -152,7 +147,6 @@ class Strings(yaml.SafeLoader):
     yaml_implicit_resolvers = {}
 
 
-# A run's name and identity keys, from its run file's join block (or the spike's top level).
 def run_plan(plan_text):
     plan = yaml.load(plan_text, Loader=Strings) or {}
     block = plan.get("join") or plan
@@ -174,7 +168,6 @@ def verify(identity, key, record, signature, namespace=NAMESPACE):
         return subprocess.run(command, input=record.encode(), capture_output=True).returncode == 0
 
 
-# What join's readers check; returns (refusal, None) or (None, commit message).
 def check(read_text, path, record_text, signature):
     match = RECORD.fullmatch(path)
     if not match:
@@ -208,7 +201,6 @@ def check(read_text, path, record_text, signature):
     return None, f"{run} round {int(round_number)}: {kind[:-1]} {name} by {identity}"
 
 
-# The contributor's DCO sign-off as the record's identity, from their commit; its email is theirs to give, not signed.
 def sign_off(identity, signoffs):
     for line in signoffs if isinstance(signoffs, list) else []:
         match = isinstance(line, str) and SIGNOFF.fullmatch(line)
@@ -217,11 +209,11 @@ def sign_off(identity, signoffs):
     return None
 
 
-# Packages by sha256 in a local directory; an S3-style bucket can stand in with the same methods.
 class Directory:
     def __init__(self, root):
         self.root = root
-        os.makedirs(os.path.join(root, "incoming"), exist_ok=True)
+        shutil.rmtree(os.path.join(root, "incoming"), ignore_errors=True)
+        os.makedirs(os.path.join(root, "incoming"))
 
     def open(self, sha256):
         path = os.path.join(self.root, sha256)
@@ -234,7 +226,6 @@ class Directory:
         os.replace(source, os.path.join(self.root, sha256))
 
 
-# Accepted records wait in sqlite until a batch commits them, at most once per interval.
 class Relay:
     def __init__(self, clone, committer, database, interval=60, now=time.time, public="http://127.0.0.1:8787", packages=None, max_package=2 << 30):
         self.clone, self.committer, self.interval, self.now = clone, committer, interval, now
@@ -243,9 +234,8 @@ class Relay:
         self.db = sqlite3.connect(database, check_same_thread=False, isolation_level=None)
         self.db.execute("CREATE TABLE IF NOT EXISTS queue (path TEXT PRIMARY KEY, record TEXT, signature TEXT, message TEXT, signoff TEXT)")
         self.db.execute("CREATE TABLE IF NOT EXISTS segments (series TEXT, number INTEGER, run TEXT, state TEXT, PRIMARY KEY (series, number))")
-        self.committed = 0.0
+        self.committed, self.rush = 0.0, RUSH
 
-    # A series' current segment (its first not finished, else its last) and the one after it, if announced.
     def segments(self, series):
         rows = self.db.execute("SELECT run, state FROM segments WHERE series = ? ORDER BY number", (series,)).fetchall()
         if not rows:
@@ -259,7 +249,7 @@ class Relay:
             current, following = self.segments(series)
         if not current:
             return None
-        repo = self.clone.url.removesuffix(".git") if "://" in self.clone.url else self.clone.url
+        repo = re.sub(r"://[^/@]*@", "://", self.clone.url.removesuffix(".git") if "://" in self.clone.url else self.clone.url)
         return {"series": series, "repo": repo, "relay": self.public, "packages": f"{self.public}/packages",
                 "run": current["run"], "state": current["state"], "next": following}
 
@@ -270,6 +260,8 @@ class Relay:
             self.clone.fetch()
             if self.clone.text(f"{run}/run.yaml") is None:
                 raise ValueError(f"no {run}/run.yaml in the runs repo")
+            if self.db.execute("SELECT 1 FROM segments WHERE series = ? AND run = ?", (series, run)).fetchone():
+                raise ValueError(f"{run} is already in {series}")
             number = self.db.execute("SELECT count(*) FROM segments WHERE series = ?", (series,)).fetchone()[0]
             self.db.execute("INSERT INTO segments VALUES (?, ?, ?, 'open')", (series, number + 1, run))
 
@@ -278,15 +270,21 @@ class Relay:
             current, _ = self.segments(series)
             if not current or current["state"] == "finished":
                 raise ValueError(f"{series} has no segment to finish")
-            self.db.execute("UPDATE segments SET state = 'finished' WHERE series = ? AND run = ?", (series, current["run"]))
+            self.db.execute("UPDATE segments SET state = 'finished' WHERE series = ? AND number = "
+                            "(SELECT min(number) FROM segments WHERE series = ? AND state != 'finished')", (series, series))
 
-    # None if identity, in the run file of a series' current or next segment, signed "<sha256> <size> <run>\n".
     def authorize(self, sha256, size, run, identity, signature):
         with self.lock:
+            self.clone.fetch()
             series = [row[0] for row in self.db.execute("SELECT DISTINCT series FROM segments WHERE run = ?", (run,))]
             open_runs = [segment["run"] for name in series for segment in self.segments(name) if segment and segment["state"] != "finished"]
-            if run not in open_runs:
-                return f"{run!r} is no series' current or next unfinished segment"
+            finished = self.db.execute("SELECT 1 FROM segments WHERE run = ? AND state = 'finished'", (run,)).fetchone()
+            pinned = finished and (subprocess.run(["git", "-C", self.clone.directory, "grep", "-q", "-F", sha256,
+                                                   f"origin/{self.clone.branch}", "--", f"{run}/rounds"]).returncode == 0
+                                   or any(path.startswith(f"{run}/rounds/") and sha256 in record
+                                          for path, record in self.db.execute("SELECT path, record FROM queue")))
+            if run not in open_runs and not pinned:
+                return f"{run!r} is no series' current or next unfinished segment, nor a finished one whose records pin {sha256}"
         plan = self.clone.text(f"{run}/run.yaml")
         key = plan and run_plan(plan)[1].get(identity)
         if not key:
@@ -310,16 +308,23 @@ class Relay:
             held = self.held(path)
             if held == (record, signature):
                 return 201, {"accepted": path}  # the same record again, as a re-push sends it
-            if held:
-                if self.queued(path) and self.now() - self.committed >= RUSH:
-                    self.flush()  # so the loser's pull shows the winner
-                return 409, {"error": f"taken: {path}"}
-            twin = self.twin(path)
-            if twin:
-                return 422, {"error": f"{path} differs only in case from {twin}"}
-            self.db.execute("INSERT INTO queue VALUES (?, ?, ?, ?, ?)", (path, record, signature, message, signoff))
-            self.db.execute("UPDATE segments SET state = 'running' WHERE run = ? AND state = 'open'", ("/".join(path.split("/")[:2]),))
-            return 201, {"accepted": path}
+            if not held:
+                twin = self.twin(path)
+                if twin:
+                    return 422, {"error": f"{path} differs only in case from {twin}"}
+                self.db.execute("INSERT INTO queue VALUES (?, ?, ?, ?, ?)", (path, record, signature, message, signoff))
+                self.db.execute("UPDATE segments SET state = 'running' WHERE run = ? AND state = 'open'", ("/".join(path.split("/")[:2]),))
+                return 201, {"accepted": path}
+            queued = self.queued(path)
+            rush = self.rush - (self.now() - self.committed) if queued else 0
+            if queued and rush <= 0:
+                self.flush()  # so the loser's pull shows the winner
+        if rush > 0:
+            time.sleep(rush)
+            with self.lock:
+                if self.queued(path):
+                    self.flush()
+        return 409, {"error": f"taken: {path}"}
 
     def queued(self, path):
         return self.db.execute("SELECT record, signature FROM queue WHERE path = ?", (path,)).fetchone()
@@ -359,7 +364,6 @@ class Relay:
         made = None
         if files:
             trailers = "".join(f"Signed-off-by: {signoff}\n" for signoff in signoffs)
-            # What the relay vouches for; the sign-offs are the contributors', passed through, and the relay adds none.
             checked = self.clone.git("rev-parse", "--short=12", f"origin/{self.clone.branch}")
             attest = f"Each record is signed by its identity; the relay checked the signatures against the run files at {checked}.\n"
             made = self.committer.commit(files, f"waldo-join: {len(messages)} record(s)\n\n" + "\n".join(messages) + "\n\n" + attest + "\n" + trailers)
@@ -368,9 +372,9 @@ class Relay:
         self.db.execute("DELETE FROM queue")
         return made
 
-    def run(self):
-        while True:
-            time.sleep(1)
+    def run(self, stop=None):
+        stop = stop or threading.Event()
+        while not stop.wait(1):
             try:
                 self.tick()
             except Exception as error:
@@ -441,22 +445,29 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(404, {"error": "POST /packages/<sha256>"})
         if not 0 < length <= self.relay.max_package:
             return self.reply(413, {"error": f"a package of 1 to {self.relay.max_package} bytes"})
-        refusal = self.relay.authorize(sha256, length, self.headers.get("X-Waldo-Run", ""), self.headers.get("X-Waldo-Identity", ""), signature)
+        try:
+            refusal = self.relay.authorize(sha256, length, self.headers.get("X-Waldo-Run", ""), self.headers.get("X-Waldo-Identity", ""), signature)
+        except Exception as error:
+            return self.reply(503, {"error": f"try again later: {error}"})
         if refusal:
             return self.reply(403, {"error": refusal})
         digest, left = hashlib.sha256(), length
-        with self.relay.packages.incoming() as file:
-            while left > 0:
-                chunk = self.rfile.read(min(left, 1 << 20))
-                if not chunk:
-                    break
-                digest.update(chunk)
-                file.write(chunk)
-                left -= len(chunk)
-        if left or digest.hexdigest() != sha256:
-            os.remove(file.name)
-            return self.reply(422, {"error": f"the body's sha256 is {digest.hexdigest()}"})
-        self.relay.packages.put(sha256, file.name)
+        file = self.relay.packages.incoming()
+        try:
+            with file:
+                while left > 0:
+                    chunk = self.rfile.read(min(left, 1 << 20))
+                    if not chunk:
+                        break
+                    digest.update(chunk)
+                    file.write(chunk)
+                    left -= len(chunk)
+            if left or digest.hexdigest() != sha256:
+                return self.reply(422, {"error": f"the body's sha256 is {digest.hexdigest()}"})
+            self.relay.packages.put(sha256, file.name)
+        finally:
+            if os.path.exists(file.name):
+                os.remove(file.name)
         self.reply(201, {"stored": sha256})
 
 
@@ -481,7 +492,8 @@ def main():
     commands.add_parser("finish", help="mark a series' current segment finished").add_argument("series")
     args = parser.parse_args()
     os.makedirs(args.state, exist_ok=True)
-    clone = Clone(args.url or f"https://github.com/{args.repo}.git", os.path.join(args.state, "clone"), args.branch)
+    url = os.path.abspath(args.url) if args.url and os.path.exists(args.url) else args.url
+    clone = Clone(url or f"https://github.com/{args.repo}.git", os.path.join(args.state, "clone"), args.branch)
     public = args.public_url or f"http://127.0.0.1:{args.port}"
     if args.command:
         organizer = Relay(clone, clone, os.path.join(args.state, "queue.sqlite"), public=public)

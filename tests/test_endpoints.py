@@ -2,12 +2,15 @@ import base64
 import hashlib
 import json
 import os
+import socket
 import subprocess
 import sys
+import time
+import unittest.mock
 import urllib.error
 import urllib.request
 
-from test_relay import ROOT, RUN, World, claim, relay, setUpModule, sign  # noqa: F401 (setUpModule runs here too)
+from test_relay import ROOT, RUN, Quiet, World, claim, relay, setUpModule, sign, submission  # noqa: F401 (setUpModule runs here too)
 
 RUN2 = "relay-test-v2"
 
@@ -76,8 +79,23 @@ class EndpointTest(World):
         self.assertEqual(self.upload(data)[0], 201)
         self.assertEqual(request(f"{self.url}packages/{sha256}"), (200, data))
         self.assertEqual(request(f"{self.url}packages/{'1' * 64}")[0], 404)
+        late, queued = b"a merge uploaded after the organizer finished", b"one whose record is still in the queue"
+        for identity, package in (("alice", late), ("bob", queued)):
+            path, text = submission(identity)
+            text = text.replace('"tokens": 0', f'"tokens": 0, "files": {{"model.safetensors": "{hashlib.sha256(package).hexdigest()}"}}')
+            self.assertEqual(self.submit(path, text, sign(text, self.keys[identity]), [f"{identity} <{identity}@waldo.invalid>"])[0], 201)
+            if identity == "alice":
+                with self.relay.lock:
+                    self.relay.flush()
         self.relay.finish("python")
-        self.assertEqual(self.upload(b"late")[0], 403, "a finished segment takes no packages")
+        self.assertEqual(self.upload(b"late")[0], 403, "a finished segment takes no new packages")
+        self.assertEqual(self.upload(late)[0], 201, "but takes those its records pin")
+        self.assertEqual(self.upload(queued)[0], 201, "committed or not yet")
+
+    def test_an_upload_the_relay_cant_check_now_is_told_to_try_again(self):
+        self.relay.announce("python", f"runs/{RUN}")
+        with unittest.mock.patch.object(self.relay.clone, "fetch", side_effect=subprocess.CalledProcessError(128, "git fetch")):
+            self.assertEqual(self.upload(b"weights")[0], 503)
 
     def test_a_package_whose_bytes_dont_match_is_refused(self):
         self.relay.announce("python", f"runs/{RUN}")
@@ -95,3 +113,32 @@ class EndpointTest(World):
         self.relay.announce("python", f"runs/{RUN2}")
         self.assertEqual(self.upload(b"weights", identity="bob", run=f"runs/{RUN2}")[0], 403)
         self.assertEqual(self.upload(b"weights", identity="alice", run=f"runs/{RUN2}")[0], 201)
+
+    def test_a_run_is_in_a_series_once(self):
+        self.relay.announce("python", f"runs/{RUN}")
+        with self.assertRaisesRegex(ValueError, "already in python"):
+            self.relay.announce("python", f"runs/{RUN}")
+
+    def test_the_page_shows_no_credentials(self):
+        self.relay.clone.url = "https://x-access-token:secret@github.com/o/runs.git"
+        self.relay.announce("python", f"runs/{RUN}")
+        self.assertEqual(self.page("python")["repo"], "https://github.com/o/runs")
+
+    def test_an_upload_cut_off_leaves_nothing_behind(self):
+        self.relay.announce("python", f"runs/{RUN}")
+        self.addCleanup(setattr, Quiet, "timeout", Quiet.timeout)
+        Quiet.timeout = 0.5
+        data = b"x" * 1000
+        sha256 = hashlib.sha256(data).hexdigest()
+        signature = base64.b64encode(sign(f"{sha256} 1000 runs/{RUN}\n", self.keys["alice"], relay.PACKAGE_NAMESPACE).encode()).decode()
+        with socket.create_connection(("127.0.0.1", int(self.url.split(":")[2].strip("/")))) as stalled:
+            stalled.sendall(f"POST /packages/{sha256} HTTP/1.1\r\nContent-Length: 1000\r\nX-Waldo-Run: runs/{RUN}\r\n"
+                            f"X-Waldo-Identity: alice\r\nX-Waldo-Signature: {signature}\r\n\r\n".encode() + data[:10])
+            stalled.recv(1)  # the relay hangs up once its timeout passes
+        incoming = os.path.join(self.relay.packages.root, "incoming")
+        deadline = time.monotonic() + 5
+        while os.listdir(incoming) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        self.assertEqual(os.listdir(incoming), [])
+        open(os.path.join(incoming, "left-by-a-crash"), "w").close()
+        self.assertEqual(os.listdir(os.path.join(relay.Directory(self.relay.packages.root).root, "incoming")), [], "swept at start")

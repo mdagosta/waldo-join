@@ -17,7 +17,8 @@ never this one, so it can't change the relay that holds its key.
 ```
 ./relay.py --app-id <id> --installation <number>    # key in ~/.waldo/relay/spike.pem; serves 127.0.0.1:8787
 ./relay.py --url /path/to/runs.git                  # no App: commits by pushing, as the tests do
-./relay.py announce <series> runs/<run>             # organizer: a series' next segment (finish <series> ends one)
+./relay.py announce <series> runs/<run>             # organizer: a series' next segment, then finish <series> ends the one before
+./waldo-join http://127.0.0.1:8787/runs/<series>    # contributor: set up, then join the series' segments
 ./client.py send                                    # signs a stand-in submission as alice and posts it
 ./client.py check <clone of the runs repo>          # re-verifies every record
 make test                                           # races, batches and rebases against a local bare repo
@@ -36,4 +37,5 @@ segment is current; `/packages/<sha256>` serves packages to anyone and takes the
 segment's identities ([ADR 0003](docs/adr/0003-join-a-run-with-one-command.md)). `spike/run.yaml` is the stand-in run, `runs/relay-spike-v1` in
 waldo-join-runs; the scripts run with [uv](https://docs.astral.sh/uv/).
 
-Next: `waldo-join <run url>`, one command to join (ADR 0003).
+`waldo-join <run url>` joins a series from a contributor's machine, asking for an identity, a
+sign-off email and a throttle the first time (ADR 0003). It needs `git-remote-relay` beside it.

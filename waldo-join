@@ -1,0 +1,613 @@
+#!/usr/bin/env python3
+# waldo-join <run url>: joins a series of waldo runs from this machine (ADR 0003). Stdlib only.
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+NAMESPACE = "waldo-join"
+PACKAGE_NAMESPACE = "waldo-join-package"
+IDENTITY = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+SHA256 = re.compile(r"[0-9a-f]{64}")
+FLOW_SCALAR = re.compile(r'''\s*(?:"([^"]*)"|'([^']*)'|((?:[^,{}\[\]:]|:(?![\s,}\]]|$))*))''')
+HOT, WARM, COOL = 42.0, 38.5, 35.0  # waldito's thermostat, in C
+NOTABLE = re.compile(r"^(== Round|-- Merge|run .* (is complete|stopped)|round \d+: |.*(another identity|publishing|fetching|accepted|dropped|gate after)|error|Error)")
+
+
+def say(text):
+    print(time.strftime("%H:%M ") + text, flush=True)
+
+
+def home():
+    return Path(os.environ.get("HOME", "~")).expanduser() / ".waldo" / "join"
+
+
+def get(url, timeout=60):
+    with urllib.request.urlopen(url, timeout=timeout) as response:
+        return response.read()
+
+
+def flow(text):
+    position = 0
+
+    def value():
+        nonlocal position
+        position = len(text) - len(text[position:].lstrip())
+        if text[position] in "{[":
+            closing, items = ("}", {}) if text[position] == "{" else ("]", [])
+            position += 1
+            while True:
+                position = len(text) - len(text[position:].lstrip())
+                if text[position] == closing:
+                    position += 1
+                    return items
+                item = value()
+                if closing == "}":
+                    position = len(text) - len(text[position:].lstrip())
+                    if text[position] != ":":
+                        raise ValueError
+                    position += 1
+                    items[item] = value()
+                else:
+                    items.append(item)
+                position = len(text) - len(text[position:].lstrip())
+                if text[position] == ",":
+                    position += 1
+                elif text[position] != closing:
+                    raise ValueError
+        match = FLOW_SCALAR.match(text, position)
+        position = match.end()
+        double, single, plain = match.groups()
+        return double if double is not None else single if single is not None else plain.strip()
+
+    try:
+        parsed = value()
+    except (IndexError, TypeError, RecursionError):
+        raise ValueError
+    if text[position:].strip():
+        raise ValueError
+    return parsed
+
+
+def uncomment(line):
+    quote = None
+    for index, char in enumerate(line):
+        if quote:
+            quote = None if char == quote else quote
+        elif char in "'\"" and (index == 0 or line[index - 1] in " \t:,[{"):
+            quote = char
+        elif char == "#" and (index == 0 or line[index - 1] in " \t"):
+            return line[:index].rstrip()
+    return line.rstrip()
+
+
+# The run file's join block, read as join reads its fields; block sequences are skipped.
+def join_block(text):
+    root = {}
+    stack = [(-1, root)]
+    lines = iter(text.splitlines())
+    for raw in lines:
+        line = uncomment(raw)
+        if not line.strip() or line.lstrip().startswith(("#", "- ")) or ":" not in line:
+            continue
+        indent = len(line) - len(line.lstrip())
+        key, _, value = line.strip().partition(":")
+        while stack[-1][0] >= indent:
+            stack.pop()
+        value = value.strip()
+        if value in ("", "{}"):
+            stack[-1][1][key.strip("'\"")] = child = {}
+            stack.append((indent, child))
+        elif value[0] in "{[":
+            first = value
+            while True:
+                try:
+                    stack[-1][1][key.strip("'\"")] = flow(value)
+                    break
+                except ValueError:
+                    more = next(lines, None)
+                    if more is None:
+                        raise ValueError(f"can't read {key.strip()}: {first} in the run file") from None
+                    value += " " + uncomment(more).strip()
+        else:
+            stack[-1][1][key.strip("'\"")] = value[1:-1] if len(value) > 1 and value[0] == value[-1] and value[0] in "'\"" else value
+    block = root.get("join")
+    return block if isinstance(block, dict) else {}
+
+
+def identity_keys(block):
+    keys = {}
+    identities = block.get("identities")
+    for name, value in (identities if isinstance(identities, dict) else {}).items():
+        key = value if isinstance(value, str) else value.get("key", "") if isinstance(value, dict) else ""
+        keys[name] = key  # as waldo compares it: a key pasted with its .pub comment isn't this machine's
+    return keys
+
+
+def ssh_verify(identity, key, data, signature, namespace=NAMESPACE):
+    with tempfile.TemporaryDirectory() as directory:
+        signers, sig = Path(directory, "signers"), Path(directory, "sig")
+        signers.write_text(f'{identity} namespaces="{namespace}" {key}\n')
+        sig.write_text(signature)
+        command = ["ssh-keygen", "-Y", "verify", "-f", str(signers), "-I", identity, "-n", namespace, "-s", str(sig)]
+        return subprocess.run(command, input=data, capture_output=True).returncode == 0
+
+
+def ssh_sign(key, text, namespace):
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory, "message")
+        path.write_text(text)
+        subprocess.run(["ssh-keygen", "-Y", "sign", "-f", str(key), "-n", namespace, str(path)], check=True, capture_output=True)
+        return Path(str(path) + ".sig").read_text()
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as file:
+        for chunk in iter(lambda: file.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+class Answers:
+    def __init__(self, args):
+        self.path = home() / "waldo-join.json"
+        self.saved = json.loads(self.path.read_text()) if self.path.exists() else {}
+        self.args = args
+
+    def get(self, name, flag, env, question, default=None, check=lambda value: True):
+        value = flag or os.environ.get(env) or self.saved.get(name)
+        while value is None or not check(value):
+            if not sys.stdin.isatty() and default and value is None:
+                value = default
+                continue
+            if not sys.stdin.isatty():
+                sys.exit(f"waldo-join: give --{name} or {env}; there's no terminal to ask in")
+            value = input(f"{question} " + (f"[{default}] " if default else "")).strip() or default
+        self.saved[name] = value
+        return value
+
+    def ask(self):
+        print("waldo-join trains with others on this machine. Your answers are kept in", self.path)
+        identity = self.get("identity", self.args.identity, "WALDO_JOIN_IDENTITY",
+                            "Your name in runs (lowercase letters, digits, . _ -):", check=lambda value: IDENTITY.fullmatch(value))
+        email = self.get("email", self.args.email, "WALDO_JOIN_EMAIL",
+                         "Email for your sign-offs, public in the runs repo:", f"{identity}@waldo.invalid", check=lambda value: "@" in value)
+        throttle = self.get("throttle", self.args.throttle, "WALDO_GPU_THROTTLE",
+                            "GPU share for training, 0.01 to 1. Lower runs cooler and quieter, and the thermostat lowers it "
+                            "further when the machine gets hot:", "0.5", check=lambda value: re.fullmatch(r"0?\.[0-9]+|1(\.0*)?", str(value)) and 0.01 <= float(value) <= 1)
+        self.save()
+        return identity, email, float(throttle)
+
+    def save(self):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text(json.dumps(self.saved, indent=2) + "\n")
+
+
+def heat():
+    if platform.system() == "Darwin" and shutil.which("macmon"):
+        try:
+            with subprocess.Popen(["macmon", "pipe", "-i", "1000"], stdout=subprocess.PIPE, text=True) as macmon:
+                sample = json.loads(macmon.stdout.readline())
+                macmon.kill()
+            return sample["temp"]["gpu_temp_avg"], max([0] + [fan["rpm"] for fan in sample.get("fans", [])])
+        except (OSError, ValueError, KeyError):
+            return None
+    temperatures = [value for value in map(sensor, Path("/sys/class/thermal").glob("thermal_zone*/temp")) if value is not None]
+    if temperatures:
+        fans = [value for value in map(sensor, Path("/sys/class/hwmon").glob("hwmon*/fan*_input")) if value is not None]
+        return max(temperatures) / 1000, None if not fans else max(fans)
+    return None
+
+
+def sensor(path):
+    try:
+        return int(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def heat_text(reading):
+    if reading is None:
+        return "heat unreadable here"
+    temperature, fan = reading
+    return f"{temperature:.0f}C" + ("" if fan is None else f" fan {fan:.0f}")
+
+
+class Joiner:
+    def __init__(self, args):
+        self.args = args
+        self.answers = Answers(args)
+        self.identity, self.email, self.budget = self.answers.ask()
+        self.level = max(0.01, self.budget / 2)  # starts at half, as waldito does: a resumed run warms before the thermostat sees it
+        self.home = home() / self.identity
+        self.key = self.home / "signing-key"
+        self.waldo = [args.waldo or os.environ.get("WALDO") or "waldo"]
+        self.wait = args.wait
+        self.hashes = {}
+        self.prepared, self.noted, self.failures, self.completed, self.unsent = None, None, 0, None, None
+
+    def check(self):
+        if not shutil.which(self.waldo[0]):
+            sys.exit(f"waldo-join: no {self.waldo[0]}; install waldo from https://github.com/openwaldo/waldo and put it on PATH")
+        if not shutil.which("uv"):
+            say("uv isn't installed; on Apple Silicon waldo-join runs MLX through it: curl -LsSf https://astral.sh/uv/install.sh | sh")
+        status = self.status(self.waldo)
+        if not status.get("training", {}).get("ready") and platform.system() == "Darwin" and shutil.which("uv"):
+            status = self.status(["uv", "run", "-q", "--with", "mlx", *self.waldo])
+            if status.get("training", {}).get("ready"):
+                self.waldo = ["uv", "run", "-q", "--with", "mlx", *self.waldo]
+        if not status.get("training", {}).get("ready"):
+            sys.exit("waldo-join: no training runtime; on Apple Silicon install uv (MLX comes through it), elsewhere PyTorch: pip install torch")
+        if not status.get("ready"):
+            sys.exit(f"waldo-join: waldo isn't ready; see `waldo status`: {'; '.join(status.get('reasons') or [])}")
+        say(f"{self.identity} trains with {status['training']['execution']['backend']['name']}, throttle {self.budget}")
+
+    def status(self, waldo):
+        shown = subprocess.run([*waldo, "--json", "status"], capture_output=True, text=True)
+        try:
+            return json.loads(shown.stdout)
+        except ValueError:
+            return {}
+
+    def enroll(self):
+        if not self.key.exists():
+            self.home.mkdir(parents=True, exist_ok=True)
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"waldo {self.identity}", "-f", str(self.key)], check=True)
+        public = " ".join(Path(str(self.key) + ".pub").read_text().split()[:2])
+        say(f"for the organizer, to add under join.identities in a segment's run file:\n    {self.identity}:\n      key: {public}")
+        return public
+
+    def page(self):
+        return json.loads(get(self.args.url))
+
+    def clone(self, page):
+        repos = self.answers.saved.setdefault("repos", {})
+        if self.args.url not in repos:  # the relay isn't trusted: the repo it names is shown once and held to
+            say(f"{self.args.url} keeps its runs in {page['repo']}; waldo-join holds it to that in {self.answers.path}")
+            repos[self.args.url] = page["repo"]
+            self.answers.save()
+        if repos[self.args.url] != page["repo"]:
+            sys.exit(f"waldo-join: the relay now names {page['repo']} as the runs repo, not {repos[self.args.url]}; "
+                     f"if the organizer moved it, remove it from {self.answers.path}")
+        directory = self.home / Path(page["repo"].rstrip("/")).name.removesuffix(".git")
+        if not (directory / ".git").exists():
+            subprocess.run(["git", "clone", "-q", "--", page["repo"], str(directory)], check=True)
+        origin = subprocess.run(["git", "-C", str(directory), "remote", "get-url", "origin"], capture_output=True, text=True).stdout.strip()
+        if origin != page["repo"]:
+            sys.exit(f"waldo-join: {directory} is a clone of {origin}, not {page['repo']}, and waldo would use it; move it aside")
+        subprocess.run(["git", "-C", str(directory), "fetch", "-q"], check=True)
+        if subprocess.run(["git", "-C", str(directory), "rev-parse", "-q", "--verify", "origin/HEAD"], capture_output=True).returncode:
+            subprocess.run(["git", "-C", str(directory), "remote", "set-head", "origin", "--auto"], capture_output=True)  # cloned empty
+        return directory
+
+    def show(self, clone, path):
+        shown = subprocess.run(["git", "-C", str(clone), "show", f"origin/HEAD:{path}"], capture_output=True)
+        return shown.stdout.decode() if shown.returncode == 0 else None
+
+    def plan(self, clone, run):
+        text = self.show(clone, f"{run}/run.yaml")
+        return join_block(text) if text else {}
+
+    def records(self, clone, run, plan):
+        keys = identity_keys(plan)
+        listed = subprocess.run(["git", "-C", str(clone), "ls-tree", "-r", "--name-only", "origin/HEAD", "--", f"{run}/rounds"],
+                                capture_output=True, text=True).stdout.split()
+        good, bad = [], []
+        for path in (path for path in listed if path.endswith(".yaml")):
+            data, signature = self.show(clone, path), self.show(clone, path + ".sig")
+            try:
+                record = json.loads(data or "")
+            except ValueError:
+                record = {}
+            identity = record.get("identity") if isinstance(record, dict) else None
+            if signature and isinstance(identity, str) and keys.get(identity) and ssh_verify(identity, keys[identity], data.encode(), signature):
+                good.append(record)
+            else:
+                bad.append(path)
+        return good, bad
+
+    def root(self, plan):
+        store = plan.get("store")
+        store = store.removeprefix("file://").rstrip("/") if isinstance(store, str) and store.startswith("file://") else None
+        return store if store and not Path.home().is_relative_to(store) else None
+
+    # None unless url is a package directory, <store>/<name>/<identity>/<dir>, and the `under` publisher's when given.
+    def local(self, plan, url, under=None):
+        store = self.root(plan)
+        path = os.path.normpath(url.removeprefix("file://")) if isinstance(url, str) and url.startswith("file://") else ""
+        parts = path[len(store or "") + 1:].split("/")
+        if not store or not path.startswith(store + "/") or len(parts) != 3 or not all(FILE.fullmatch(part) for part in parts) \
+                or under not in (None, "/".join(parts[:2])):
+            return None
+        return Path(self.args.store or store).joinpath(*parts)
+
+    def digest(self, path):
+        stat = path.stat()
+        key = (str(path), stat.st_size, stat.st_mtime_ns)
+        if key not in self.hashes:
+            self.hashes[key] = sha256_file(path)
+        return self.hashes[key]
+
+    def sync(self, page, clone, run, plan, quiet=False):
+        uploaded_path = self.home / "uploaded.json"
+        uploaded = set(json.loads(uploaded_path.read_text())) if uploaded_path.exists() else set()
+        store, name = self.root(plan), plan.get("name")
+        mine = Path(self.args.store or store) / name / self.identity if store and isinstance(name, str) and FILE.fullmatch(name) else None
+        sent = unsent = 0
+        for file in sorted(path for path in mine.glob("*/*") if path.is_file()) if mine else []:
+            digest, size = self.digest(file), file.stat().st_size
+            if digest in uploaded:
+                continue
+            signature = ssh_sign(self.key, f"{digest} {size} {run}\n", PACKAGE_NAMESPACE)
+            headers = {"X-Waldo-Run": run, "X-Waldo-Identity": self.identity, "X-Waldo-Signature": base64.b64encode(signature.encode()).decode()}
+            with open(file, "rb") as body:
+                request = urllib.request.Request(f"{page['packages']}/{digest}", data=body, headers={**headers, "Content-Length": str(size)}, method="POST")
+                try:
+                    urllib.request.urlopen(request, timeout=600).close()
+                except urllib.error.HTTPError as error:
+                    say(f"upload of {file.parent.name}/{file.name} refused: {error.code} {error.read().decode(errors='replace').strip()}")
+                    continue
+                except OSError as error:
+                    say(f"upload of {file.parent.name}/{file.name} failed: {error}; trying again after the next pass")
+                    unsent += 1
+                    continue
+            uploaded.add(digest)
+            sent += 1
+        uploaded_path.write_text(json.dumps(sorted(uploaded)))
+        records, _ = self.records(clone, run, plan)
+        wanted = [(f"{plan.get('name', '')}/{record['identity']}", record.get("url", ""), record.get("files") or {})
+                  for record in records if record.get("files")]
+        base = plan.get("base") or {}
+        if isinstance(base, dict) and base.get("url"):
+            wanted.append((None, base["url"], base.get("files") or {}))
+        fetched = 0
+        for under, url, files in wanted:
+            target = self.local(plan, url, under)
+            for name, digest in files.items() if target and isinstance(files, dict) else []:
+                if not (FILE.fullmatch(name) and SHA256.fullmatch(str(digest))):
+                    continue
+                path = target / name
+                if path.exists() and self.digest(path) != digest:
+                    say(f"{path} isn't what {url} pins; left as it is")
+                elif not path.exists():
+                    fetched += self.download(f"{page['packages']}/{digest}", path, digest, url)
+        if (sent or fetched) and not quiet:
+            say(f"store: {sent} file(s) up, {fetched} down")
+        return unsent
+
+    def download(self, url, path, digest, package):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        partial = path.with_name(path.name + ".partial")
+        check = hashlib.sha256()
+        try:
+            with urllib.request.urlopen(url, timeout=600) as response, open(partial, "wb") as file:
+                for chunk in iter(lambda: response.read(1 << 20), b""):
+                    check.update(chunk)
+                    file.write(chunk)
+        except OSError as error:
+            partial.unlink(missing_ok=True)
+            if getattr(error, "code", None) != 404:  # a 404 is a package not uploaded yet
+                say(f"download of {package}/{path.name} failed: {error}")
+            return 0
+        if check.hexdigest() != digest:
+            partial.unlink()
+            say(f"the package host sent the wrong bytes for {package}/{path.name}; refused")
+            return 0
+        partial.replace(path)
+        return 1
+
+    def environment(self, page, clone):
+        here = str(Path(__file__).resolve().parent)
+        env = dict(os.environ, PATH=here + os.pathsep + os.environ.get("PATH", ""), WALDO_GPU_THROTTLE=f"{self.budget}",
+                   WALDO_CONFIG=str(self.home / "waldo-config.json"))  # join hands its workers this as their live config
+        remote = subprocess.run(["git", "-C", str(clone), "remote", "get-url", "origin"], capture_output=True, text=True).stdout.strip()
+        count = int(env.get("GIT_CONFIG_COUNT") or 0)
+        env.update({"GIT_CONFIG_COUNT": str(count + 1), f"GIT_CONFIG_KEY_{count}": f"url.relay::{page['relay']}/.pushInsteadOf",
+                    f"GIT_CONFIG_VALUE_{count}": remote})
+        return env
+
+    def run_pass(self, page, clone, run):
+        command = [*self.waldo, "model", "join", page["repo"], run, "--identity", self.identity, "--email", self.email, "--once"]
+        log = home() / "logs" / f"{self.identity}.log"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        result = "worked"
+        with open(log, "a") as saved, subprocess.Popen(command, env=self.environment(page, clone), stdout=subprocess.PIPE,
+                                                       stderr=subprocess.STDOUT, text=True) as child:
+            for line in child.stdout:
+                saved.write(line)
+                line = line.strip()
+                if NOTABLE.match(line):
+                    say(f"{self.identity}: {line}")
+                if re.match(r"run .* (is complete|stopped)", line):
+                    result = "done"
+                elif "until others finish" in line:
+                    result = "idle"
+        return "failed" if child.returncode else result
+
+    def settings(self, config=None):
+        env = {name: value for name, value in os.environ.items() if name != "WALDO_CONFIG"}
+        shown = subprocess.run([*self.waldo, "--json", "config", "show"], capture_output=True, text=True,
+                               env=env | ({"WALDO_CONFIG": str(config)} if config else {}))
+        try:
+            return json.loads(shown.stdout)
+        except ValueError:
+            return {}
+
+    def configure(self, key, value):
+        config = self.home / "waldo-config.json"
+        if not config.exists():
+            source = Path(self.settings().get("path", "/nonexistent"))
+            if source.exists():
+                self.home.mkdir(parents=True, exist_ok=True)
+                config.touch(mode=0o600)
+                shutil.copyfile(source, config)
+        done = subprocess.run([*self.waldo, "config", "set", key, value], env=dict(os.environ, WALDO_CONFIG=str(config)),
+                              capture_output=True, text=True)
+        return done.stderr.strip() or f"waldo config set {key} failed" if done.returncode else None
+
+    def thermostat(self, stop):
+        while not stop.wait(60):
+            reading = heat()
+            if reading is None:
+                continue
+            temperature, fan = reading
+            step, level = self.budget / 10, self.level
+            if temperature > HOT or (platform.system() == "Darwin" and fan):
+                level = level / 2 if level / 2 >= step else 0.0
+            elif temperature > WARM:
+                level = max(0.0, level - step)
+            else:
+                level = min(self.budget, max(0.01, level + (step / 2 if temperature < COOL else step / 4)))
+            level = level if level >= 0.01 else 0.0  # waldo takes 0.01 to 1, or 0 to pause
+            if abs(level - self.level) > 1e-9:
+                say(f"thermostat: throttle {self.level:.2f} -> {level:.2f} at {heat_text(reading)}")
+                self.level = level
+                error = self.configure("gpu.throttle", f"{level:.4f}")
+                if error:
+                    say(f"thermostat: {error}")
+
+    def prepare(self, page, clone):
+        following = page["next"]["run"]
+        plan = self.plan(clone, following)
+        say(f"getting ready for {following} while {page['run']} finishes")
+        if (plan.get("base") or {}).get("url"):
+            say(f"  downloading its base, {plan['base'].get('model', '')}")
+            self.sync(page, clone, following, plan, quiet=True)
+            target = self.local(plan, plan["base"]["url"])
+            files = plan["base"].get("files") or {}
+            missing = [name for name in files if not target or not (target / name).exists()]
+            say("  base ready" if not missing else f"  base not on the package host yet: {', '.join(missing)}")
+        say(f"  preflight: waldo model forecast {following}/run.yaml, at throttle {self.budget} ({heat_text(heat())})")
+        with tempfile.TemporaryDirectory() as directory:
+            run_file = Path(directory, "run.yaml")
+            run_file.write_text(self.show(clone, f"{following}/run.yaml") or "")
+            began = time.monotonic()
+            forecast = subprocess.run([*self.waldo, "model", "forecast", str(run_file)], capture_output=True, text=True,
+                                      env=dict(os.environ, WALDO_GPU_THROTTLE=f"{self.budget}"))
+            outcome = "ok" if forecast.returncode == 0 else f"failed: {forecast.stderr.strip()[-200:]}"
+            say(f"  preflight {outcome} in {time.monotonic() - began:.0f}s ({heat_text(heat())})")
+        for run in (page["run"], following):
+            good, bad = self.records(clone, run, self.plan(clone, run))
+            say(f"  {run}: {len(good)} record(s) verified" + (f", {len(bad)} refused: {', '.join(bad)}" if bad else ""))
+
+    def listed(self, clone, run, public):
+        return identity_keys(self.plan(clone, run)).get(self.identity) == public
+
+    def segment(self, page, clone, public):
+        current, following = page["run"], page.get("next")
+        if page["state"] != "finished" and current != self.completed and self.listed(clone, current, public):
+            return current
+        if following and self.listed(clone, following["run"], public):
+            return "next"
+        return None
+
+    def note(self, text):
+        if text != self.noted:
+            say(text)
+            self.noted = text
+
+    def main(self):
+        self.check()
+        public = self.enroll()
+        stop = threading.Event()
+        if heat() is None:
+            say(f"heat isn't readable on this machine, so the thermostat is off; the throttle stays at {self.budget}")
+        else:
+            threading.Thread(target=self.thermostat, args=(stop,), daemon=True).start()
+        self.configure("gpu.throttle", f"{self.level:.4f}")
+        current = self.settings(self.home / "waldo-config.json").get("values", {}).get("disclosure.provider")
+        if not (current and Path(current).is_file()):
+            provider = self.settings().get("values", {}).get("disclosure.provider")
+            error = self.configure("disclosure.provider", provider) if provider and Path(provider).is_file() else f"{provider} isn't a file" if provider else "none is set"
+            if error:
+                sys.exit(f"waldo-join: waldo exports each unit with its provider's details ({error}); set them once with "
+                         "`waldo config set disclosure.provider <provider.json>` (waldo's docs/MODEL-EXPORTS.md), then run this again")
+        try:
+            while not self.turn(public):
+                pass
+        finally:
+            stop.set()
+
+    def turn(self, public):
+        try:
+            page = self.page()
+            clone = self.clone(page)
+            where = self.segment(page, clone, public)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
+            say(f"can't read the run: {error}; trying again in {self.wait:.0f}s")
+            time.sleep(self.wait)
+            return False
+        if self.unsent and self.unsent != where and not self.sync(page, clone, self.unsent, self.plan(clone, self.unsent), quiet=True):
+            self.unsent = None
+        if where is None and (page["run"] == self.completed or page["state"] == "finished" and self.listed(clone, page["run"], public)):
+            if page["state"] == "finished" and not self.unsent:
+                say(f"{page['run']} is finished, and the series has no segment after it; done")
+                return True
+            self.note(f"{page['run']} is complete; waiting for the organizer to announce a segment that lists {self.identity}")
+        elif where is None:
+            self.note(f"{self.identity} isn't in {page['run']}" + (f" or {page['next']['run']}" if page.get("next") else "")
+                      + "; send the organizer the lines above, and leave this running")
+        elif where == "next":
+            if self.prepared != page["next"]["run"]:
+                self.prepare(page, clone)
+                self.prepared = page["next"]["run"]
+        else:
+            plan = self.plan(clone, where)
+            try:
+                self.sync(page, clone, where, plan)
+                result = self.run_pass(page, clone, where)
+                self.unsent = where if self.sync(page, clone, where, plan) else None
+            except (OSError, ValueError, subprocess.CalledProcessError) as error:
+                say(f"{self.identity}: {error}")
+                result = "failed"
+            if result == "failed":
+                self.failures += 1
+                if self.failures > 6:
+                    sys.exit(f"waldo-join: join kept failing; its log is {home() / 'logs' / (self.identity + '.log')}")
+                pause = self.wait * 2 ** self.failures
+                say(f"{self.identity}: the pass failed; trying again in {pause:.0f}s ({self.failures} of 6)")
+                time.sleep(pause)
+                return False
+            self.failures = 0
+            if result == "done":
+                self.completed = where
+            if result == "worked":
+                return False
+        time.sleep(self.wait)
+        return False
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Join a series of waldo training runs from this machine.")
+    parser.add_argument("url", help="the run url, https://<relay>/runs/<series>")
+    parser.add_argument("--identity", help="your name in runs (WALDO_JOIN_IDENTITY)")
+    parser.add_argument("--email", help="email for sign-offs (WALDO_JOIN_EMAIL); default <identity>@waldo.invalid")
+    parser.add_argument("--throttle", help="GPU share, 0.01 to 1 (WALDO_GPU_THROTTLE)")
+    parser.add_argument("--store", default=os.environ.get("WALDO_JOIN_STORE"), help="keep packages here, not in the run file's store: "
+                        "for tests with a stand-in waldo, as waldo itself reads the run file's (WALDO_JOIN_STORE)")
+    parser.add_argument("--waldo", help="the waldo executable (WALDO); waldo on PATH by default")
+    parser.add_argument("--wait", type=float, default=float(os.environ.get("WALDO_JOIN_WAIT", "60")), help="seconds between checks")
+    args = parser.parse_args()
+    try:
+        Joiner(args).main()
+    except KeyboardInterrupt:
+        say("stopped; run it again to carry on where join left off")
+
+
+if __name__ == "__main__":
+    main()

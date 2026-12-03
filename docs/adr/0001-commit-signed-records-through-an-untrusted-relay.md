@@ -30,7 +30,8 @@ installed on and nothing else.
   in batches at most once a minute: GitHub allows about 500 content-creating
   requests an hour, and a commit takes three. A 409 for a queued record commits
   the waiting batch first, so the record holding the path is in git before the
-  relay answers, unless the last commit was under 10 seconds ago.
+  relay answers; if the last commit was under 10 seconds ago, the 409 waits out
+  the rest first.
 - The relay reads each repository from its own git clone, and spends the App's
   API calls only on commits.
 - The App is installed on runs repositories only, never on this one.
