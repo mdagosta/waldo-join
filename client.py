@@ -22,6 +22,11 @@ import yaml
 NAMESPACE = "waldo-join"
 
 
+# Every plain scalar is a string, as join's Go decoder reads names.
+class Strings(yaml.SafeLoader):
+    yaml_implicit_resolvers = {}
+
+
 def sign(text, key):
     with tempfile.TemporaryDirectory() as directory:
         path = os.path.join(directory, "record.yaml")
@@ -45,7 +50,8 @@ def send(args):
     if args.tamper:
         text = text.replace('"tokens": 0', '"tokens": 999999')
     path = f"runs/{args.run}/rounds/round-{args.round:04d}/submissions/{args.unit}-{args.identity}.yaml"
-    body = json.dumps({"path": path, "record": text, "signature": signature}).encode()
+    signoffs = [f"{args.identity} <{args.identity}@waldo.invalid>"]  # join's default sign-off
+    body = json.dumps({"path": path, "record": text, "signature": signature, "signoffs": signoffs}).encode()
     request = urllib.request.Request(args.relay.rstrip("/") + "/records", data=body, method="POST")
     request.add_header("Content-Type", "application/json")
     try:
@@ -62,7 +68,8 @@ def check(args):
     for plan_path in sorted(glob.glob(os.path.join(args.clone, "runs", "*", "run.yaml"))):
         run_dir = os.path.dirname(plan_path)
         with open(plan_path) as file:
-            identities = (yaml.safe_load(file) or {}).get("identities") or {}
+            plan = yaml.load(file, Loader=Strings) or {}
+            identities = (plan.get("join") or plan).get("identities") or {}  # a run file's join block, or the spike's
         with tempfile.NamedTemporaryFile("w", suffix=".signers") as signers:
             for name, value in identities.items():
                 key = value if isinstance(value, str) else (value or {}).get("key")

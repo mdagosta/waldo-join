@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+# git runs this for a push to relay::<relay url>; it sends the pushed records to the relay (ADR 0002). Stdlib only.
+
+import json
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+
+RECORD = re.compile(r"^runs/[a-z0-9][a-z0-9._-]{0,63}/rounds/round-[0-9]{4}/(claims|submissions|merges)/[A-Za-z0-9._-]+\.yaml$")
+
+
+class Refused(Exception):
+    pass
+
+
+def git(*args):
+    return subprocess.run(["git", *args], check=True, capture_output=True).stdout.decode()
+
+
+# The records each commit in base..tip adds, oldest first, as (path, record, signature, the commit's sign-offs).
+def records(base, tip):
+    if git("rev-list", "--merges", f"{base}..{tip}").strip():
+        raise Refused("merge commits don't go through the relay")
+    found = []
+    for commit in git("rev-list", "--reverse", f"{base}..{tip}").split():
+        fields = git("diff-tree", "--no-commit-id", "-r", "--no-renames", "--name-status", "-z", commit).split("\0")[:-1]
+        changes = dict(zip(fields[1::2], fields[0::2]))
+        for path, status in changes.items():
+            record = path[:-4] if path.endswith(".sig") else path
+            if status != "A" or not RECORD.fullmatch(record) or changes.get(record) != "A" or changes.get(record + ".sig") != "A":
+                raise Refused(f"only new signed records go through the relay, not {path}")
+        signoffs = git("log", "-1", "--format=%(trailers:key=Signed-off-by,valueonly)", commit).split("\n")
+        for path in sorted(path for path in changes if not path.endswith(".sig")):
+            found.append((path, git("cat-file", "blob", f"{commit}:{path}"), git("cat-file", "blob", f"{commit}:{path}.sig"),
+                          [line for line in signoffs if line]))
+    if not found:
+        raise Refused("no records to send")
+    return found
+
+
+def post(relay, path, record, signature, signoffs):
+    body = json.dumps({"path": path, "record": record, "signature": signature, "signoffs": signoffs}).encode()
+    request = urllib.request.Request(relay.rstrip("/") + "/records", data=body, method="POST")
+    request.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            return response.status, json.loads(response.read() or b"{}")
+    except urllib.error.HTTPError as error:
+        try:
+            return error.code, json.loads(error.read() or b"{}")
+        except ValueError:
+            return error.code, {"error": f"HTTP {error.code}"}
+    except (urllib.error.URLError, OSError) as error:
+        return 0, {"error": f"can't reach the relay: {error}"}
+
+
+def push(relay, spec, refs, head):
+    source, _, destination = spec.partition(":")
+    if source.startswith("+") or not source:
+        return f"error {destination} the relay only adds records; it doesn't force or delete"
+    if destination != head:
+        return f"error {destination} the relay writes only {head}"
+    base = refs[destination]
+    if subprocess.run(["git", "cat-file", "-e", f"{base}^{{commit}}"], capture_output=True).returncode != 0:
+        return f"error {destination} fetch first"
+    if subprocess.run(["git", "merge-base", "--is-ancestor", base, source], capture_output=True).returncode != 0:
+        return f"error {destination} non-fast forward"
+    try:
+        found = records(base, source)
+    except Refused as why:
+        return f"error {destination} {why}"
+    for path, record, signature, signoffs in found:
+        status, body = post(relay, path, record, signature, signoffs)
+        if status != 201:
+            why = " ".join(str(body.get("error") or f"HTTP {status}").split())  # one line: a newline could forge an "ok"
+            return f"error {destination} {why}"
+    print(f"relay: {len(found)} record(s) accepted; they reach the repository within a minute", file=sys.stderr)
+    # Not "ok": that moves origin/<branch> here, and pull --rebase's fork-point then drops the unlanded commit.
+    return f"error {destination} no match"
+
+
+def main():
+    remote, relay = sys.argv[1], sys.argv[2].removesuffix(".git")  # what pushInsteadOf appends from a clone URL ending .git
+    # pushInsteadOf rewrites only the push URL; the remote's own URL is the runs repo.
+    url = subprocess.run(["git", "remote", "get-url", remote], capture_output=True, text=True).stdout.strip()
+    refs, head, batch = {}, None, []
+    for line in sys.stdin:
+        line = line.rstrip("\n")
+        if line == "capabilities":
+            print("push\n", flush=True)
+        elif line.startswith("list"):
+            if not url:
+                sys.exit(f"git-remote-relay: push through a named remote whose URL is the runs repo, not {relay}")
+            for entry in git("ls-remote", "--symref", url).splitlines():
+                value, name = entry.split("\t")
+                if value.startswith("ref: ") and name == "HEAD":
+                    head = value[5:]
+                    print(f"@{head} HEAD")
+                elif name != "HEAD" and not name.endswith("^{}"):
+                    refs[name] = value
+                    print(f"{value} {name}")
+            print(flush=True)
+        elif line.startswith("push "):
+            batch.append(line[5:])
+        elif line == "" and batch:
+            for spec in batch:
+                print(push(relay, spec, refs, head))
+            print(flush=True)
+            batch = []
+        elif line == "":
+            break
+        else:
+            sys.exit(f"git-remote-relay: unsupported command {line!r}")
+
+
+if __name__ == "__main__":
+    main()

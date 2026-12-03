@@ -2,3 +2,4 @@
 
 - [0001: Commit signed join records through an untrusted relay](0001-commit-signed-records-through-an-untrusted-relay.md)
 - [0002: Reach the relay through a git remote helper](0002-reach-the-relay-through-a-git-remote-helper.md)
+- [0003: Join a run with one command](0003-join-a-run-with-one-command.md)
