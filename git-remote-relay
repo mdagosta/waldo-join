@@ -2,9 +2,11 @@
 # git runs this for a push to relay::<relay url>; it sends the pushed records to the relay (ADR 0002). Stdlib only.
 
 import json
+import os
 import re
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -40,6 +42,15 @@ def records(base, tip):
     return found
 
 
+# Into waldo-join's log when it runs this, so one file holds the relay's answers beside join's lines.
+def note(text):
+    try:
+        with open(os.environ["WALDO_JOIN_LOG"], "a") as file:
+            file.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} relay: {text}\n")
+    except (KeyError, OSError):
+        pass
+
+
 def post(relay, path, record, signature, signoffs):
     body = json.dumps({"path": path, "record": record, "signature": signature, "signoffs": signoffs}).encode()
     request = urllib.request.Request(relay.rstrip("/") + "/records", data=body, method="POST")
@@ -73,10 +84,11 @@ def push(relay, spec, refs, head):
         return f"error {destination} {why}"
     for path, record, signature, signoffs in found:
         status, body = post(relay, path, record, signature, signoffs)
+        note(f"{status or 'unreachable'} {path}: {' '.join(str(body.get('error') or 'queued').split())}")
         if status != 201:
             why = " ".join(str(body.get("error") or f"HTTP {status}").split())  # one line: a newline could forge an "ok"
             return f"error {destination} {why}"
-    print(f"relay: {len(found)} record(s) accepted; they reach the repository within a minute", file=sys.stderr)
+    print(f"relay: {len(found)} record(s) queued; they reach the repository within a minute", file=sys.stderr)
     # Not "ok": that moves origin/<branch> here, and pull --rebase's fork-point then drops the unlanded commit.
     return f"error {destination} no match"
 

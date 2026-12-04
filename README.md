@@ -12,30 +12,51 @@ every reader re-verifies every signature from a plain git clone.
 The App writes only runs repositories (today [mdagosta/waldo-join-runs](https://github.com/mdagosta/waldo-join-runs)),
 never this one, so it can't change the relay that holds its key.
 
-## Use
+## Join a run
+
+On an Apple Silicon Mac:
+
+```
+brew install go uv macmon
+git clone https://github.com/mdagosta/waldo-join.git && cd waldo-join
+./waldo-join https://mdagosta.com/waldo/runs/<series>
+```
+
+It needs Python 3.9 or later; macOS's own `/usr/bin/python3` will do. The first time it asks for
+your name in runs, an email for sign-offs and a GPU throttle, and prints a key line to send the
+organizer. The provider details in its model exports
+([docs/MODEL-EXPORTS.md](https://github.com/openwaldo/waldo/blob/main/docs/MODEL-EXPORTS.md)) are
+the organizer's, named by each segment; until one does, waldo's example. It builds its own waldo, installs MLX, routes its pushes
+through the relay for its own process only, and updates itself from this repository's main between
+passes. Its log, `~/.waldo/join/logs/<identity>.log`, holds every line with a time and a source, for
+you or an agent to follow. `WALDO=<path>` runs your own waldo build instead.
+
+## Run the relay
 
 ```
 ./relay.py --app-id <id> --installation <number>    # key in ~/.waldo/relay/spike.pem; serves 127.0.0.1:8787
 ./relay.py --url /path/to/runs.git                  # no App: commits by pushing, as the tests do
 ./relay.py announce <series> runs/<run>             # organizer: a series' next segment, then finish <series> ends the one before
-./waldo-join http://127.0.0.1:8787/runs/<series>    # contributor: set up, then join the series' segments
+./relay.py next <series> --from <merge record>      # organizer: writes the next segment from a merge, for review
 ./client.py send                                    # signs a stand-in submission as alice and posts it
 ./client.py check <clone of the runs repo>          # re-verifies every record
 make test                                           # races, batches and rebases against a local bare repo
 ```
 
-A contributor puts `git-remote-relay` on their `PATH` and sends pushes to the runs repository
-through the relay ([ADR 0002](docs/adr/0002-reach-the-relay-through-a-git-remote-helper.md)):
+`relay.py next` writes `runs/<run>/run.yaml`, the last segment's renamed with `base:` from a merge
+the round decided, and `runs/<run>/waldo-join.yaml`: the waldo commit everyone in the segment runs (main's head
+when it's written) and the prompts waldo-join answers with each round's merge. It carries over the
+last segment's `mode: raw` (answer the prompts as raw continuations, not chat) and `provider:` (a
+provider details file in the runs repo, by its path there). The organizer reviews them, adds
+newcomers' keys, commits, pushes and announces. Size a segment's units so each round is real
+compute, hours rather than minutes: the relay syncs every minute either way, and a long inner loop
+between merges is what moves a model, with the gates keeping it on course.
 
-```
-git config --global url."relay::http://127.0.0.1:8787/".pushInsteadOf https://github.com/mdagosta/waldo-join-runs
-```
-
-The relay keeps its clone, queue and packages in `~/.waldo/relay/state` and commits at most once a
-minute (`--interval`). `GET /runs/<series>` says where a series' records and packages go and which
-segment is current; `/packages/<sha256>` serves packages to anyone and takes them, signed, from a
-segment's identities ([ADR 0003](docs/adr/0003-join-a-run-with-one-command.md)). `spike/run.yaml` is the stand-in run, `runs/relay-spike-v1` in
-waldo-join-runs; the scripts run with [uv](https://docs.astral.sh/uv/).
-
-`waldo-join <run url>` joins a series from a contributor's machine, asking for an identity, a
-sign-off email and a throttle the first time (ADR 0003). It needs `git-remote-relay` beside it.
+`waldo-join` reaches the relay through `git-remote-relay`, beside it
+([ADR 0002](docs/adr/0002-reach-the-relay-through-a-git-remote-helper.md)). The relay keeps its
+clone, queue and packages in `~/.waldo/relay/state` and commits at most once a minute
+(`--interval`). `GET /runs/<series>` says where a series' records and packages go and which segment
+is current; `/packages/<sha256>` serves packages to anyone and takes them, signed, from a segment's
+identities ([ADR 0003](docs/adr/0003-join-a-run-with-one-command.md)). `spike/run.yaml` is the
+stand-in run, `runs/relay-spike-v1` in waldo-join-runs; the scripts run with
+[uv](https://docs.astral.sh/uv/).

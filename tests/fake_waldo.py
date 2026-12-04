@@ -110,7 +110,12 @@ class Join:
         model = f"waldo-{name}-r0000-merge-{weights.hexdigest()[:12]}"
         files, url = self.package(store, plan, model, weights.hexdigest().encode())
         print(f"-- Merge round 0: {len(submissions)} units accepted, 0 dropped")
-        record = {**base, "kind": "waldo-join-merge", "model": model, "model_sha256": files["model.safetensors"], "files": files, "url": url}
+        accepted = list({record["unit"]: {"unit": record["unit"], "identity": record["identity"]} for record in submissions.values()}.values())
+        evidence = [{"unit": unit, "start_loss": 2.0, "replicas": [{"identity": record["identity"], "heldout_loss": 1.5}
+                                                                  for record in submissions.values() if record["unit"] == unit]} for unit in units]
+        record = {**base, "kind": "waldo-join-merge", "accepted": accepted, "dropped": [], "evidence": evidence, "model": model,
+                  "model_sha256": files["model.safetensors"], "files": files, "url": url}
+        (self.home / "models" / model).mkdir(parents=True, exist_ok=True)
         self.commit(f"{self.run}/rounds/round-0000/merges/{self.identity}.yaml", record, f"{name} round 0: merge")
         return 0
 
@@ -127,6 +132,9 @@ def main(args):
         settings[args[2]] = args[3]
         config.parent.mkdir(parents=True, exist_ok=True)
         config.write_text(json.dumps(settings))
+    elif args[:3] == ["--json", "model", "chat"] and "--prompts" in args:
+        for line in sys.stdin:
+            print(json.dumps({"model": args[3], "prompt": json.loads(line), "result": {"text": f"{args[3]} answers\x1b[2J"}}))
     elif args[:2] == ["model", "forecast"]:
         print("forecast: ready")
     elif args[:2] == ["model", "join"]:

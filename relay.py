@@ -9,6 +9,8 @@ import argparse
 import base64
 import datetime
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
@@ -31,12 +33,14 @@ PACKAGE_NAMESPACE = "waldo-join-package"
 RUN_DIR = re.compile(r"runs/[a-z0-9][a-z0-9._-]{0,63}")
 SERIES = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
+FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 RECORD = re.compile(r"^runs/([a-z0-9][a-z0-9._-]{0,63})/rounds/round-([0-9]{4})/(claims|submissions|merges)/([A-Za-z0-9._-]+)\.yaml$")
 KINDS = {"claims": "waldo-join-claim", "submissions": "waldo-join-submission", "merges": "waldo-join-merge"}
 MAX_BODY = 1 << 20
 NOT_A_RECORD = "not a record path: runs/<run>/rounds/round-NNNN/{claims,submissions,merges}/<name>.yaml"
 RUSH = 10  # seconds from one commit to a 409's early one; a 409 sooner waits out the rest
 SIGNOFF = re.compile(r"^(.+) <[^<>\s]+>$")
+WALDO_REPO = "https://github.com/openwaldo/waldo.git"
 
 
 class GitHub:
@@ -147,6 +151,33 @@ class Strings(yaml.SafeLoader):
     yaml_implicit_resolvers = {}
 
 
+# A key twice in a mapping is refused, as join's Go decoder refuses it.
+class Unique(yaml.SafeLoader):
+    def construct_mapping(self, node, deep=False):
+        keys = [key.value for key, _ in node.value]
+        if len(keys) != len(set(keys)):
+            raise yaml.constructor.ConstructorError(None, None, "a key is there twice", node.start_mark)
+        return super().construct_mapping(node, deep)
+
+
+# waldo-join, beside this file: `next` writes what its readers read, and pins the merge its rule decides.
+def waldo_join():
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "waldo-join")
+    loader = importlib.machinery.SourceFileLoader("waldo_join", path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("waldo_join", loader))
+    loader.exec_module(module)
+    return module
+
+
+def run_plan_block(plan_text):
+    try:
+        plan = yaml.load(plan_text, Loader=Strings) or {}
+    except yaml.YAMLError as error:
+        raise ValueError(f"the run file doesn't read as YAML: {error}") from None
+    block = plan.get("join") if isinstance(plan, dict) else None
+    return block if isinstance(block, dict) else {}
+
+
 def run_plan(plan_text):
     plan = yaml.load(plan_text, Loader=Strings) or {}
     block = plan.get("join") or plan
@@ -199,6 +230,47 @@ def check(read_text, path, record_text, signature):
     if not verify(identity, key, record_text, signature):
         return f"the signature doesn't verify against {identity}'s key", None
     return None, f"{run} round {int(round_number)}: {kind[:-1]} {name} by {identity}"
+
+
+# A YAML double-quoted scalar with every character that isn't printable escaped, line separators included.
+def quoted(text):
+    escape = lambda char: {'"': '\\"', "\\": "\\\\"}.get(char) or (f"\\u{ord(char):04x}" if ord(char) < 0x10000 else f"\\U{ord(char):08x}")
+    return '"' + "".join(char if char.isprintable() and char not in '"\\' else escape(char) for char in text) + '"'
+
+
+def plain(value):
+    return value if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/:+-]*", value) and yaml.safe_load(value) == value else json.dumps(value)
+
+
+# The run file's text with the join block's name and base replaced; the rest, comments included, as it was.
+def renamed(text, name, base):
+    lines = text.splitlines()
+    start = next((index for index, line in enumerate(lines) if re.match(r"join:\s*(#.*)?$", line)), None)
+    if start is None:
+        raise ValueError("the run file has no join block")
+    end = next((index for index in range(start + 1, len(lines)) if lines[index][:1] not in ("", " ", "#")), len(lines))
+    indent = min(len(line) - len(line.lstrip()) for line in lines[start + 1:end] if line.strip() and not line.lstrip().startswith("#"))
+    pad = " " * indent
+
+    def field(key):
+        first = next((index for index in range(start + 1, end) if re.match(rf"{pad}{key}:(\s|$)", lines[index])), None)
+        past = first + 1 if first is not None else None
+        while past is not None and past < end and lines[past].strip() and len(lines[past]) - len(lines[past].lstrip()) > indent:
+            past += 1
+        return first, past
+
+    block = [f"{pad}base:"] + [f"{pad}  {key}: {plain(base[key])}" for key in ("model", "url", "model_sha256")]
+    block += [f"{pad}  files:"] + [f"{pad}    {plain(file)}: {digest}" for file, digest in sorted(base["files"].items(), key=lambda item: item[0].lower())]
+    named, after = field("name")
+    if named is None:
+        raise ValueError("the run file's join block has no name")
+    lines[named:after] = [f"{pad}name: {plain(name)}"]
+    first, past = field("base")
+    if first is None:
+        lines[named + 1:named + 1] = block
+    else:
+        lines[first:past] = block
+    return "\n".join(lines) + "\n"
 
 
 def sign_off(identity, signoffs):
@@ -272,6 +344,76 @@ class Relay:
                 raise ValueError(f"{series} has no segment to finish")
             self.db.execute("UPDATE segments SET state = 'finished' WHERE series = ? AND number = "
                             "(SELECT min(number) FROM segments WHERE series = ? AND state != 'finished')", (series, series))
+
+    # The segment after the series' last: its run file, renamed and based on the merge a round decided, and its sidecar.
+    def following(self, series, merge_path, waldo, name=None):
+        with self.lock:
+            row = self.db.execute("SELECT run FROM segments WHERE series = ? ORDER BY number DESC LIMIT 1", (series,)).fetchone()
+            segments = [run.removeprefix("runs/") for (run,) in self.db.execute("SELECT run FROM segments WHERE series = ?", (series,))]
+            if not row:
+                raise ValueError(f"no series {series}")
+            self.clone.fetch()
+        last = row[0]
+        match = RECORD.fullmatch(merge_path)
+        if not match or f"runs/{match[1]}" != last or match[3] != "merges":
+            raise ValueError(f"--from names a merge record of {series}'s last segment, {last}/rounds/round-NNNN/merges/<identity>.yaml")
+        record, signature = self.clone.text(merge_path), self.clone.text(merge_path + ".sig")
+        refusal, _ = check(self.clone.text, merge_path, record or "", signature or "")
+        if record is None or refusal:
+            raise ValueError(f"{merge_path}: {refusal or 'not in the runs repo'}")
+        merge, joiner = json.loads(record), waldo_join()
+        plan_text = self.clone.text(f"{last}/run.yaml")
+        plan = run_plan_block(plan_text)
+        round_dir = os.path.dirname(os.path.dirname(merge_path))
+        records = []
+        for path in self.clone.git("ls-tree", "-r", "--name-only", f"origin/{self.clone.branch}", "--", round_dir + "/").split("\n"):
+            text = self.clone.text(path) if path.endswith(".yaml") else None
+            if text is not None and not check(self.clone.text, path, text, self.clone.text(path + ".sig") or "")[0]:
+                records.append(json.loads(text))
+        chosen, voted = joiner.decided(records, plan, int(match[2])), joiner.votes(records, plan, int(match[2]))[0]
+        if not chosen or merge not in voted or joiner.decision(chosen) != joiner.decision(merge):
+            raise ValueError(f"{merge_path} isn't the merge round {int(match[2])} decided: a quorum of its closers agreeing")
+        base = {key: merge.get(key) for key in ("model", "url", "model_sha256", "files")}
+        files = base["files"] if isinstance(base["files"], dict) else {}
+        if not all(isinstance(base[key], str) for key in ("model", "url")) or not SHA256.fullmatch(str(base["model_sha256"])) or not files \
+                or not all(FILE.fullmatch(str(file)) and SHA256.fullmatch(str(digest)) for file, digest in files.items()):
+            raise ValueError(f"{merge_path} has no model, url, sha256 and files to pin")
+        if name is None:
+            number = re.fullmatch(r"(.*?)([0-9]+)", last.removeprefix("runs/"))
+            name = f"{number[1]}{int(number[2]) + 1:0{len(number[2])}d}" if number else f"{last.removeprefix('runs/')}-2"
+        if not SERIES.fullmatch(name):
+            raise ValueError(f"{name} isn't a run name; give one with --name")
+        try:
+            original = yaml.load(plan_text, Loader=Unique)
+            text = renamed(plan_text, name, base)
+            written = yaml.load(text, Loader=Unique)
+        except yaml.YAMLError as error:
+            raise ValueError(f"the run file doesn't read as YAML: {error}") from None
+        original["join"].update(name=name, base=base)
+        if written != original:
+            raise ValueError("the new run file doesn't read back as the last one renamed and rebased")
+        try:
+            old_text = self.clone.text(f"{last}/waldo-join.yaml") or "{}"
+            old, was = yaml.load(old_text, Loader=Unique) or {}, joiner.sidecar(old_text)["waldo"]
+            prompts = old.get("prompts") or []
+        except (yaml.YAMLError, AttributeError, ValueError):
+            raise ValueError(f"can't read {last}/waldo-join.yaml") from None
+        if not isinstance(prompts, list) or not all(isinstance(prompt, str) for prompt in prompts):
+            raise ValueError(f"{last}/waldo-join.yaml's prompts aren't a list of text")
+        kept = {key: old[key] for key in ("mode", "provider") if isinstance(old.get(key), str)}
+        sidecar = (f"# waldo-join's, beside run.yaml: everyone in {name} runs this waldo, and sees these prompts answered after each merge.\n"
+                   f"waldo: {waldo}\n" + "".join(f"{key}: {quoted(value)}\n" for key, value in kept.items())
+                   + "prompts:\n" + "".join(f"  - {quoted(prompt)}\n" for prompt in prompts))
+        read = joiner.sidecar(sidecar)
+        if read["waldo"] != waldo or read["prompts"] != [prompt for prompt in prompts if prompt] \
+                or read["mode"] != kept.get("mode", "chat") or read["provider"] != kept.get("provider"):
+            raise ValueError("waldo-join wouldn't read the new waldo-join.yaml as written")
+        # Comments naming the series' segments described the old one; the read-back above holds the rest.
+        text = f"# {name}: written by relay.py next from {merge_path}\n" + "".join(
+            line for line in text.splitlines(keepends=True) if not (line.lstrip().startswith("#") and any(run in line for run in segments)))
+        if yaml.load(text, Loader=Unique) != original:
+            raise ValueError("the new run file doesn't read back as the last one renamed and rebased")
+        return f"runs/{name}", text, sidecar, was
 
     def authorize(self, sha256, size, run, identity, signature):
         with self.lock:
@@ -471,6 +613,28 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(201, {"stored": sha256})
 
 
+def write_next(args, organizer):
+    head = subprocess.run(["git", "ls-remote", args.waldo_repo, "refs/heads/main"], capture_output=True, text=True).stdout.split()
+    if not head:
+        sys.exit(f"relay: can't read main's head from {args.waldo_repo}")
+    try:
+        merge = os.path.relpath(os.path.abspath(args.merge), os.path.abspath(args.to)) if os.path.exists(args.merge) else args.merge
+        run, text, sidecar, was = organizer.following(args.series, merge, head[0], args.name)
+    except ValueError as error:
+        sys.exit(f"relay: {error}")
+    directory = os.path.join(args.to, run)
+    if os.path.exists(directory):
+        sys.exit(f"relay: {directory} is already there")
+    os.makedirs(directory)
+    for name, content in (("run.yaml", text), ("waldo-join.yaml", sidecar)):
+        with open(os.path.join(directory, name), "w") as file:
+            file.write(content)
+    moved = "as before" if was and head[0].startswith(was) else f"was {(was or 'none')[:7]}"
+    print(f"wrote {directory}/run.yaml and waldo-join.yaml (waldo {head[0][:7]}, main's head; {moved}); "
+          "review them, add the newcomers' keys, then:\n"
+          f"  git add {run} && git commit -s -m '{run}' && git push\n  ./relay.py announce {args.series} {run}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app-id", help="commit as this GitHub App; without it, commit by pushing to --url")
@@ -490,11 +654,19 @@ def main():
     announcing.add_argument("series")
     announcing.add_argument("run", help="runs/<run>")
     commands.add_parser("finish", help="mark a series' current segment finished").add_argument("series")
+    writing = commands.add_parser("next", help="write the segment after a series' last, based on one of its merges, for review")
+    writing.add_argument("series")
+    writing.add_argument("--from", dest="merge", required=True, help="the merge record: runs/<run>/rounds/round-NNNN/merges/<identity>.yaml")
+    writing.add_argument("--name", help="the new segment's run name; the last one's, its number one up, by default")
+    writing.add_argument("--to", default=".", help="the organizer's clone of the runs repo; the current directory by default")
+    writing.add_argument("--waldo-repo", default=WALDO_REPO, help="stamp this repo's main head as the segment's waldo")
     args = parser.parse_args()
     os.makedirs(args.state, exist_ok=True)
     url = os.path.abspath(args.url) if args.url and os.path.exists(args.url) else args.url
     clone = Clone(url or f"https://github.com/{args.repo}.git", os.path.join(args.state, "clone"), args.branch)
     public = args.public_url or f"http://127.0.0.1:{args.port}"
+    if args.command == "next":
+        return write_next(args, Relay(clone, clone, os.path.join(args.state, "queue.sqlite")))
     if args.command:
         organizer = Relay(clone, clone, os.path.join(args.state, "queue.sqlite"), public=public)
         try:

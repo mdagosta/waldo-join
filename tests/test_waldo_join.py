@@ -1,5 +1,6 @@
 import argparse
 import hashlib
+import shutil
 import importlib.machinery
 import importlib.util
 import json
@@ -10,7 +11,8 @@ import threading
 import time
 import unittest.mock
 
-from test_relay import ROOT, RUN, World, git, setUpModule, sign  # noqa: F401 (setUpModule runs here too)
+import yaml
+from test_relay import ROOT, RUN, World, git, relay, setUpModule, sign  # noqa: F401 (setUpModule runs here too)
 
 SEGMENT = "python-2"
 loader = importlib.machinery.SourceFileLoader("waldo_join", os.path.join(ROOT, "waldo-join"))
@@ -31,7 +33,16 @@ class WaldoJoinTest(World):
             file.write(f'#!/bin/sh\nexec "{sys.executable}" "{os.path.join(ROOT, "tests", "fake_waldo.py")}" "$@"\n')
         os.chmod(self.waldo, 0o755)
 
-    def machine(self, identity, provider=True):
+    def add_file(self, path, text):
+        seed = os.path.join(self.tmp, "seed")
+        with open(os.path.join(seed, path), "w") as file:
+            file.write(text)
+        git(seed, "add", ".")
+        git(seed, "commit", "-q", "-m", f"add {path}")
+        git(seed, "pull", "-q", "--rebase", "origin", "main")
+        git(seed, "push", "-q", "origin", "main")
+
+    def machine(self, identity, provider=True, update=None):
         root = os.path.join(self.tmp, "machines", identity)
         os.makedirs(os.path.join(root, "home", ".config", "waldo"))
         if provider is not None:
@@ -44,7 +55,10 @@ class WaldoJoinTest(World):
                    WALDO_JOIN_IDENTITY=identity, WALDO_GPU_THROTTLE="0.5")
         log = open(os.path.join(root, "output"), "w")
         self.addCleanup(log.close)
-        command = [sys.executable, os.path.join(ROOT, "waldo-join"), f"{self.url}runs/python", "--store", env["FAKE_STORE"], "--wait", "0.3"]
+        if update:
+            env.update(WALDO_JOIN_UPDATE_REPO=update[1], WALDO_JOIN_UPDATE_EVERY="0", WALDO_JOIN_LEVEL="0.3")
+        script = os.path.join(update[0] if update else ROOT, "waldo-join")
+        command = [sys.executable, script, f"{self.url}runs/python", "--store", env["FAKE_STORE"], "--wait", "0.3"]
         process = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
         self.addCleanup(lambda: process.poll() is None and process.kill())
         return root, process
@@ -67,11 +81,12 @@ class WaldoJoinTest(World):
         self.until(lambda: all("send the organizer" in self.output(root) for root, _ in machines.values()), "both to ask to enroll")
         for root, _ in machines.values():
             self.assertIn("    key: ssh-ed25519 ", self.output(root))
-        self.add_run(SEGMENT, keys, "  store: file:///var/tmp/waldo-join\n  units:\n    u0: [TheAlgorithms/Python]\n  replicas: 2\n")
+        self.add_run(SEGMENT, keys, "  store: file:///var/tmp/waldo-join\n  units:\n    u0: [TheAlgorithms/Python]\n  replicas: 2\n  closers: 1\n")
+        self.add_file(f"runs/{SEGMENT}/waldo-join.yaml", 'prompts:\n  - "say hi"  # the first\n')
         self.relay.announce("python", f"runs/{SEGMENT}")
         self.until(lambda: all("record(s) verified" in self.output(root) for root, _ in machines.values()), "both to get ready")
         self.relay.finish("python")
-        self.until(lambda: all(f"runs/{SEGMENT} is complete; waiting" in self.output(root) for root, _ in machines.values()),
+        self.until(lambda: all(f"waiting for the organizer to announce the segment after runs/{SEGMENT}" in self.output(root) for root, _ in machines.values()),
                    "both to finish the round and wait for the next segment")
         self.relay.finish("python")
         for identity, (root, process) in machines.items():
@@ -82,10 +97,23 @@ class WaldoJoinTest(World):
             self.assertEqual(settings["gpu.throttle"], "0.2500", "the thermostat's start: half the throttle")
             self.assertEqual(settings["disclosure.provider"], os.path.join(root, "provider.json"), "join's exports need the user's provider")
             self.assertEqual(os.stat(file.name).st_mode & 0o777, 0o600, "it can hold an API key")
+            output = self.output(root)
+            self.assertIn(f"{SEGMENT} round 0 merged: 1 unit(s), 0 dropped; loss 2 -> 1.5 (-25.0%); yours u0 1.500", output)
+            self.assertNotIn("\x1b", output)
+            with open(os.path.join(root, "home", ".waldo", "join", "logs", f"{identity}.log")) as file:
+                log = file.read()
+            if "> say hi\n" in output:  # the closer holds the merged model; the other notes it hasn't
+                self.assertIn("> say hi\n" + " " * 19 + "waldo-python-2-r0000-merge-", output)
+                self.assertIn("answers\\x1b[2J", output, "a model's escape sequences are shown, not run")
+            else:
+                self.assertIn("a closer's waldo-join answers them", log)
+            for line in (" waldo-join: for the organizer", " join: == Round 0", " relay: 201 runs/python-2/rounds/round-0000/"):
+                self.assertIn(line, log, "one log: waldo-join's lines, join's, and the relay's answers")
         rounds = f"main:runs/{SEGMENT}/rounds/round-0000"
         self.assertEqual(git(self.runs, "ls-tree", "--name-only", f"{rounds}/claims/").stdout.split()[::2],
                          ["close-1.yaml", "u0-1.yaml", "u0-2.yaml"])
         self.assertEqual(len(git(self.runs, "ls-tree", "--name-only", f"{rounds}/merges/").stdout.split()), 2)
+        self.assertEqual(sum("  > say hi\n" in self.output(root) for root, _ in machines.values()), 1)
         for identity, (root, _) in machines.items():  # each store holds the other's package, downloaded and checked
             other = "bob" if identity == "alice" else "alice"
             self.assertTrue(os.path.exists(os.path.join(root, "store", SEGMENT, other, f"waldo-{SEGMENT}-r0000-u0-{other}", "model.safetensors")))
@@ -96,11 +124,40 @@ class WaldoJoinTest(World):
 
     def test_a_machine_without_a_disclosure_provider_stops_before_joining(self):
         self.relay.announce("python", f"runs/{RUN}")
-        for identity, provider, reason in (("carol", None, "none is set"), ("dave", False, "provider.json isn't a file")):
+        for identity, provider in (("carol", None), ("dave", False)):
             root, process = self.machine(identity, provider)
             self.assertEqual(process.wait(timeout=60), 1, self.output(root))
-            self.assertIn(reason, self.output(root))
-            self.assertIn("waldo config set disclosure.provider", self.output(root))
+            self.assertIn("give --provider or WALDO_JOIN_PROVIDER", self.output(root))
+        example = os.path.join(self.tmp, "machines", "erin", "home", ".waldo", "join", "waldo", "src", "docs", "examples")
+        os.makedirs(example)
+        with open(os.path.join(example, "eu-gpai-provider.json"), "w") as file:
+            file.write("{}\n")
+        root, _ = self.machine("erin", False)
+        self.until(lambda: "provider details for model exports: waldo's example" in self.output(root), "waldo's example, not a question")
+
+    def test_a_segment_names_the_organizers_provider_details(self):
+        self.add_run(SEGMENT, self.keys, "  store: file:///var/tmp/waldo-join\n")
+        os.makedirs(os.path.join(self.tmp, "seed", "providers"))
+        self.add_file("providers/org.json", '{"kind": "waldo-disclosure-provider"}\n')
+        self.add_file(f"runs/{SEGMENT}/waldo-join.yaml", "provider: providers/org.json\n")
+        alice = self.joiner("alice", None)
+        alice.waldo = [self.waldo]
+        clone = alice.clone({"repo": self.runs})
+        with unittest.mock.patch("builtins.print") as printed:
+            alice.provide(clone, f"runs/{SEGMENT}")
+            alice.provide(clone, f"runs/{SEGMENT}")
+        self.assertEqual(printed.call_count, 1, "said once")
+        with open(alice.config) as file:
+            self.assertEqual(json.load(file)["disclosure.provider"], str(alice.home / "provider.json"))
+        self.assertEqual((alice.home / "provider.json").read_text(), '{"kind": "waldo-disclosure-provider"}\n')
+
+    def test_a_submission_the_relay_queued_is_no_failure(self):
+        alice = self.joiner("alice", None)
+        clone = alice.clone({"repo": self.runs})
+        alice.waldo = [sys.executable, "-c", "print('Error: round 0 unit u0: the runs repo did not accept this submission'); raise SystemExit(1)"]
+        with unittest.mock.patch("builtins.print") as printed:
+            self.assertEqual(alice.run_pass({"repo": self.runs, "relay": "http://127.0.0.1:1"}, clone, f"runs/{RUN}"), "round 0's u0 submission")
+        self.assertEqual(printed.call_count, 0, "no error on screen")
 
     def joiner(self, identity, store):
         patch = unittest.mock.patch.dict(os.environ, HOME=os.path.join(self.tmp, "machines", identity, "home"))
@@ -161,10 +218,151 @@ class WaldoJoinTest(World):
         alice = self.joiner("alice", None)
         alice.budget, alice.level, written = 0.3, 0.0, []
         alice.configure = lambda key, value: written.append(value)
+        alice.training.set()
         stop = unittest.mock.Mock(wait=unittest.mock.Mock(side_effect=[False, True]))
-        with unittest.mock.patch.object(waldo_join, "heat", return_value=(36.0, None)):
+        with unittest.mock.patch.object(waldo_join, "heat", return_value=(40.0, None)):
             alice.thermostat(stop)
         self.assertEqual(written, ["0.0100"], "from a pause, the least waldo takes, not 0.0075")
+
+    def test_the_thermostat_holds_on_a_cold_reading_or_with_nothing_training(self):
+        alice = self.joiner("alice", None)
+        alice.level, written = 0.25, []
+        alice.configure = lambda key, value: written.append(value)
+        for reading, training in (((6.0, None), True), ((45.0, None), False)):
+            alice.training.set() if training else alice.training.clear()
+            stop = unittest.mock.Mock(wait=unittest.mock.Mock(side_effect=[False, True]))
+            with unittest.mock.patch.object(waldo_join, "heat", return_value=reading):
+                alice.thermostat(stop)
+        self.assertEqual((written, alice.level), ([], 0.25), "a power-gated part's 6C isn't cool, and an idle wait isn't hot")
+        alice.level, alice.budget = 0.0, 0.5
+        alice.training.set()
+        for reading in ((6.0, None), None):
+            stop = unittest.mock.Mock(wait=unittest.mock.Mock(side_effect=[False, True]))
+            with unittest.mock.patch.object(waldo_join, "heat", return_value=reading):
+                alice.thermostat(stop)
+        self.assertEqual(written, ["0.0100"], "paused, a GPU reads cold or not at all: it steps up to train and warm")
+
+    def test_the_thermostat_logs_each_minutes_reading_while_training(self):
+        alice = self.joiner("alice", None)
+        alice.budget, alice.level = 0.4, 0.2
+        alice.configure = lambda key, value: None
+        alice.training.set()
+        stop = unittest.mock.Mock(wait=unittest.mock.Mock(side_effect=[False, False, True]))
+        with unittest.mock.patch.object(waldo_join, "heat", return_value=(40.0, 0, "cpu 30.0C, gpu 40.0C, gpu 6.0W, chip 9.0W")):
+            alice.thermostat(stop)
+        with open(waldo_join.screen.log.path) as file:
+            log = file.read()
+        self.assertIn("thermostat: 40C fan 0 rpm (cpu 30.0C, gpu 40.0C, gpu 6.0W, chip 9.0W), throttle 0.20 -> 0.21\n", log)
+        self.assertIn("thermostat: 40C fan 0 rpm (cpu 30.0C, gpu 40.0C, gpu 6.0W, chip 9.0W), throttle 0.21 -> 0.22\n", log)
+
+    def test_the_status_line_shows_how_far_the_unit_has_trained(self):
+        alice = self.joiner("alice", None)
+        alice.milestone("== Round 1 (posttrain), unit py-b: alice trains waldo-py-r0001-py-b-alice ==")
+        self.assertIsNone(alice.milestone("training/sft           running     step 229/442, loss 0.0149, 341 tokens/s, ETA 1h 32m"))
+        self.assertEqual(alice.doing, "training py-b 51%")
+        alice.display("closing the round")
+        alice.milestone("training/sft           running     step 12/40, loss 0.1, 300 tokens/s, ETA 5m")
+        self.assertEqual(alice.doing, "closing the round", "a step line moves only a unit's training")
+
+    def test_a_series_not_announced_yet_is_checked_less_often(self):
+        alice = self.joiner("alice", None)
+        alice.args.url, alice.wait, slept = f"{self.url}runs/nothing-yet", 60, []
+        with unittest.mock.patch.object(waldo_join.time, "sleep", slept.append), unittest.mock.patch("builtins.print"):
+            for _ in range(5):
+                self.assertFalse(alice.turn("ssh-ed25519 AAAA"))
+            self.relay.announce("nothing-yet", f"runs/{RUN}")
+            alice.turn("ssh-ed25519 AAAA")
+        self.assertEqual(slept, [60, 120, 240, 300, 300, 60], "60s, about 5 minutes, then 60s once it's there")
+
+    def test_the_log_rotates(self):
+        log = waldo_join.Log(waldo_join.Path(self.tmp, "logs", "alice.log"))
+        with unittest.mock.patch.object(waldo_join, "LOG_BYTES", 100):
+            for number in range(40):
+                log.write("join", f"line {number:02d} " + "x" * 40)
+        names = sorted(path.name for path in log.path.parent.iterdir())
+        self.assertEqual(names, ["alice.log", "alice.log.1", "alice.log.2", "alice.log.3", "alice.log.4"])
+        self.assertIn(" join: line 39 ", log.path.read_text())
+
+    def test_a_segments_waldo_must_be_on_main(self):
+        upstream = os.path.join(self.tmp, "waldo-src")
+        git(self.tmp, "init", "-q", "-b", "main", upstream)
+        git(upstream, "commit", "-q", "--allow-empty", "-m", "on main")
+        good = git(upstream, "rev-parse", "HEAD").stdout.strip()
+        git(upstream, "checkout", "-q", "-b", "elsewhere")
+        git(upstream, "commit", "-q", "--allow-empty", "-m", "not on main")
+        bad = git(upstream, "rev-parse", "HEAD").stdout.strip()
+        git(upstream, "checkout", "-q", "main")
+        alice = self.joiner("alice", None)
+        alice.pinned = None
+        with unittest.mock.patch.object(waldo_join, "WALDO_REPO", upstream), unittest.mock.patch("builtins.print"):
+            self.assertEqual((alice.builds.resolve(good[:7]), alice.builds.resolve(bad), alice.builds.resolve("--help")), (good, None, None))
+            self.add_file(f"runs/{RUN}/waldo-join.yaml", f"waldo: {bad}\n")
+            clone = alice.clone({"repo": self.runs})
+            self.assertFalse(alice.segment_waldo(clone, f"runs/{RUN}"))
+            self.assertIn("isn't a commit on openwaldo/waldo main", alice.noted)
+            self.add_file(f"runs/{RUN}/waldo-join.yaml", 'waldo: "abc\n')
+            alice.clone({"repo": self.runs})
+            self.assertFalse(alice.segment_waldo(clone, f"runs/{RUN}"))
+            self.assertIn(f"can't read runs/{RUN}/waldo-join.yaml", alice.noted)
+        with unittest.mock.patch.object(waldo_join, "WALDO_REPO", os.path.join(self.tmp, "nowhere")), unittest.mock.patch("builtins.print"):
+            offline = self.joiner("bob", None)
+            offline.pinned = None
+            with self.assertRaisesRegex(SystemExit, "can't clone waldo .*; check the network, or set WALDO="):
+                offline.check()
+
+    def test_it_updates_itself_and_keeps_running_past_a_bad_version(self):
+        self.relay.announce("python", f"runs/{RUN}")
+        upstream, checkout = os.path.join(self.tmp, "waldo-join.git"), os.path.join(self.tmp, "waldo-join")
+        git(self.tmp, "init", "-q", "-b", "main", checkout)
+        for name in ("waldo-join", "git-remote-relay"):
+            shutil.copy2(os.path.join(ROOT, name), checkout)
+        git(checkout, "add", ".")
+        git(checkout, "commit", "-q", "-m", "first")
+        git(self.tmp, "clone", "-q", "--bare", checkout, upstream)
+        work = os.path.join(self.tmp, "work")
+        git(self.tmp, "clone", "-q", upstream, work)
+        os.chmod(os.path.join(work, "git-remote-relay"), 0o644)  # its --check fails without the helper
+        git(work, "commit", "-q", "-am", "broken")
+        git(work, "push", "-q", "origin", "main")
+        root, process = self.machine("alice", update=(checkout, upstream))
+        self.until(lambda: "failed its check; " in self.output(root), "the broken version refused")
+        first = git(checkout, "rev-parse", "HEAD").stdout.strip()
+        os.chmod(os.path.join(work, "git-remote-relay"), 0o755)
+        git(work, "commit", "-q", "-am", "fixed")
+        git(work, "push", "-q", "origin", "main")
+        fixed = git(work, "rev-parse", "HEAD").stdout.strip()
+        self.until(lambda: self.output(root).count("waldo-join trains with others") == 2, "the restart")
+        self.assertIn(f"waldo-join updated {first[:7]} -> {fixed[:7]}; restarting", self.output(root))
+        self.assertEqual(git(checkout, "rev-parse", "HEAD").stdout.strip(), fixed)
+        config = os.path.join(root, "home", ".waldo", "join", "alice", "waldo-config.json")
+        self.until(lambda: self.output(root).count("its log, for you") == 2, "the restarted process to set its throttle")
+        with open(config) as file:
+            self.assertEqual(json.load(file)["gpu.throttle"], "0.3000", "the level carried over, not reset to half the throttle")
+        process.kill()
+        process.wait()
+
+    def test_two_processes_on_one_checkout_both_restart_on_an_update(self):
+        self.relay.announce("python", f"runs/{RUN}")
+        upstream, checkout = os.path.join(self.tmp, "waldo-join.git"), os.path.join(self.tmp, "waldo-join")
+        git(self.tmp, "init", "-q", "-b", "main", checkout)
+        for name in ("waldo-join", "git-remote-relay"):
+            shutil.copy2(os.path.join(ROOT, name), checkout)
+        git(checkout, "add", ".")
+        git(checkout, "commit", "-q", "-m", "first")
+        first = git(checkout, "rev-parse", "HEAD").stdout.strip()
+        git(self.tmp, "clone", "-q", "--bare", checkout, upstream)
+        machines = {identity: self.machine(identity, update=(checkout, upstream)) for identity in ("alice", "bob")}
+        self.until(lambda: all("its log, for you" in self.output(root) for root, _ in machines.values()), "both to start")
+        work = os.path.join(self.tmp, "work")
+        git(self.tmp, "clone", "-q", upstream, work)
+        git(work, "commit", "-q", "--allow-empty", "-m", "second")
+        git(work, "push", "-q", "origin", "main")
+        second = git(work, "rev-parse", "HEAD").stdout.strip()
+        for root, process in machines.values():
+            self.until(lambda: f"waldo-join updated {first[:7]} -> {second[:7]}; restarting" in self.output(root), "each to restart, not only the first")
+            self.until(lambda: self.output(root).count("its log, for you") == 2, "the restarted process to run")
+            process.kill()
+            process.wait()
 
     def test_a_clone_made_while_the_runs_repo_was_empty_reads_it_later(self):
         empty = os.path.join(self.tmp, "empty", "runs.git")
@@ -198,6 +396,20 @@ class WaldoJoinTest(World):
         self.assertEqual(block["name"], "python-v1")
         with self.assertRaisesRegex(ValueError, "can't read units"):
             waldo_join.join_block("join:\n  units: " + "[" * 5000 + "]" * 5000 + "\n")
+        block = waldo_join.join_block("join:\n  units:  # a third each\n    py-a:\n      [ray-project/ray,\n       psf/requests]\n"
+                                      "    py-b:\n      [pallets/flask]\n  replicas: 2\n")
+        self.assertEqual(block["units"], {"py-a": ["ray-project/ray", "psf/requests"], "py-b": ["pallets/flask"]}, "a flow list on the line after its key")
+        self.assertEqual(block["replicas"], "2")
+        nasty = ['say "hi" #now', "tab\there", "emoji \U0001f600 and \x1b", "it's: a", "- dash"]
+        self.assertEqual(waldo_join.sidecar(yaml.safe_dump({"waldo": "4504189", "prompts": nasty})), {"waldo": "4504189", "prompts": nasty, "mode": "chat", "provider": None},
+                         "PyYAML's own style: the list at column 0, its escapes")
+        self.assertEqual(waldo_join.sidecar('prompts: [\n  "What is 2+2?",\n  "Name a color"\n]\n')["prompts"], ["What is 2+2?", "Name a color"])
+        for bad in ('waldo: "abc\n', 'prompts:\n  - "\\x4"\n', 'prompts:\n  - "\\q"\n'):
+            with self.assertRaises(ValueError):
+                waldo_join.sidecar(bad)
+        self.assertEqual(waldo_join.sidecar('waldo: 4504189  # main\nprompts:\n  - "def add(a, b):\\n"\n' "  - 'it''s'\n  - plain # c\n"),
+                         {"waldo": "4504189", "prompts": ["def add(a, b):\n", "it's", "plain"], "mode": "chat", "provider": None})
+        self.assertEqual(waldo_join.sidecar("mode: raw\nprovider: ../x.json\n"), {"waldo": None, "prompts": [], "mode": "raw", "provider": None})
 
     def test_a_clone_of_another_repo_with_the_same_name_is_refused(self):
         other = os.path.join(self.tmp, "elsewhere", "runs.git")
@@ -249,3 +461,125 @@ class WaldoJoinTest(World):
             env = alice.environment({"relay": "http://relay"}, clone)
         self.assertEqual((env["GIT_CONFIG_COUNT"], env["GIT_CONFIG_KEY_0"], env["GIT_CONFIG_KEY_1"]),
                          ("2", "user.name", "url.relay::http://relay/.pushInsteadOf"))
+
+    def signed(self, path, record, identity):
+        os.makedirs(os.path.join(self.tmp, "seed", os.path.dirname(path)), exist_ok=True)
+        text = json.dumps(record, indent=2) + "\n"
+        with open(os.path.join(self.tmp, "seed", path + ".sig"), "w") as file:
+            file.write(sign(text, self.keys[identity]))
+        self.add_file(path, text)
+        return text
+
+    def test_next_writes_the_following_segment_from_the_decided_merge(self):
+        compose = "kind: waldo-model-compose\nschema: 1\n"
+        self.add_run("py-live-0009", self.keys, "  store: file:///var/tmp/waldo-join  # every machine's\n  units:  # a unit each\n"
+                     "    u0:\n      [a/b,\n       c/d]\n  replicas: 2\n  closers: 1\n  base: {model: old, url: file:///var/tmp/waldo-join/x/alice/old,\n"
+                     "         model_sha256: aa, files: {model.safetensors: aa}}\n  rounds: {pretrain: 1}\n")
+        seed, run = os.path.join(self.tmp, "seed"), "runs/py-live-0009"
+        with open(os.path.join(seed, run, "run.yaml")) as file:
+            self.add_file(f"{run}/run.yaml", compose + "# py-live-0009: the ninth segment\n" + file.read())
+        nasty = ['say "hi" #now', "tab\there", "emoji \U0001f600", "it's: a", "line\u2028separator", "del\x7f"]
+        kept = {"mode": "raw", "provider": "providers/earth.json"}
+        self.add_file(f"{run}/waldo-join.yaml", yaml.safe_dump({"waldo": "4504189", "prompts": nasty, **kept}))
+        rounds = f"{run}/rounds/round-0000"
+        self.signed(f"{rounds}/claims/close-1.yaml", {"kind": "waldo-join-claim", "schema": 1, "run": "py-live-0009", "round": 0,
+                                                       "slot": "close-1", "attempt": 1, "identity": "alice"}, "alice")
+        merge = {"kind": "waldo-join-merge", "schema": 1, "run": "py-live-0009", "round": 0, "model": "merged",
+                 "url": "file:///var/tmp/waldo-join/py-live-0009/alice/merged", "model_sha256": "b" * 64,
+                 "files": {"model.safetensors": "b" * 64, "config.json": "c" * 64}}
+        self.signed(f"{rounds}/merges/alice.yaml", {**merge, "identity": "alice"}, "alice")
+        self.signed(f"{rounds}/merges/bob.yaml", {**merge, "identity": "bob"}, "bob")
+        self.relay.announce("live", run)
+        with self.assertRaisesRegex(ValueError, "isn't the merge round 0 decided"):
+            self.relay.following("live", f"{rounds}/merges/bob.yaml", "a" * 40)
+        path = f"{rounds}/merges/alice.yaml"
+        new, written, sidecar, was = self.relay.following("live", path, "a" * 40)
+        self.assertEqual((new, was), ("runs/py-live-0010", "4504189"))
+        self.assertIn("  units:  # a unit each\n    u0:\n      [a/b,\n       c/d]\n  replicas: 2\n", written, "the rest as it was")
+        self.assertTrue(written.startswith(f"# py-live-0010: written by relay.py next from {path}\n" + compose), "the old header dropped")
+        self.assertIn("  rounds: {pretrain: 1}\n  identities:\n", written)
+        block = waldo_join.join_block(written)
+        self.assertEqual((block["name"], block["units"], block["store"]), ("py-live-0010", {"u0": ["a/b", "c/d"]}, "file:///var/tmp/waldo-join"))
+        self.assertEqual(block["base"], {key: merge[key] for key in ("model", "url", "model_sha256", "files")})
+        self.assertEqual(waldo_join.sidecar(sidecar), {"waldo": "a" * 40, "prompts": nasty, **kept})
+        with self.assertRaisesRegex(ValueError, "isn't a run name"):
+            self.relay.following("live", path, "a" * 40, name="Not A Name")
+        self.add_file(f"{run}/waldo-join.yaml", "prompts: just one\n")
+        with self.assertRaisesRegex(ValueError, "aren't a list of text"):
+            self.relay.following("live", path, "a" * 40)
+        with open(os.path.join(seed, path), "w") as file:
+            file.write(json.dumps({**merge, "identity": "alice", "model": "swapped"}, indent=2) + "\n")
+        git(seed, "commit", "-q", "-am", "a forged merge")
+        git(seed, "push", "-q", "origin", "main")
+        with self.assertRaisesRegex(ValueError, "signature doesn't verify"):
+            self.relay.following("live", path, "a" * 40)
+        with self.assertRaisesRegex(ValueError, "last segment"):
+            self.relay.following("live", f"runs/{RUN}/rounds/round-0000/merges/alice.yaml", "a" * 40)
+
+    def test_next_rebases_a_run_file_whose_base_comes_before_its_name(self):
+        text = ("join:\n  base:\n    model: old\n    url: file:///s/old\n    model_sha256: aa\n    files:\n      a.bin: aa\n      b.bin: bb\n"
+                "  name: seg-1\n  replicas: 2\n  store: file:///s\n")
+        base = {"model": "new", "url": "file:///s/new", "model_sha256": "b" * 64, "files": {"model.safetensors": "b" * 64}}
+        written = yaml.load(relay.renamed(text, "seg-2", base), Loader=relay.Unique)
+        self.assertEqual(written, {"join": {"base": base, "name": "seg-2", "replicas": 2, "store": "file:///s"}})
+        with self.assertRaises(yaml.YAMLError):
+            yaml.load("join:\n  name: a\n  name: b\n", Loader=relay.Unique)
+
+    def test_only_the_decided_merge_is_shown_and_a_malformed_one_is_survived(self):
+        alice = self.joiner("alice", None)
+        alice.sidecar = lambda clone, run: {"waldo": None, "prompts": []}
+        plan = {"closers": "1", "identities": {"alice": "k", "bob": "k"}}
+        claim = {"kind": "waldo-join-claim", "round": 0, "slot": "close-1", "attempt": 1, "identity": "alice"}
+        forged = {"kind": "waldo-join-merge", "round": 0, "identity": "bob", "model": "x", "model_sha256": "a" * 64,
+                  "evidence": [{"unit": "u0", "start_loss": 9.9, "replicas": [{"identity": "alice", "heldout_loss": 0.001}]}]}
+        real = {"kind": "waldo-join-merge", "round": 0, "identity": "alice", "dropped": 5, "accepted": "u0",
+                "evidence": [{"unit": "u\x1b]0;pwned\x07", "start_loss": 2.0, "replicas": 3}, "junk"]}
+        printed = []
+        with unittest.mock.patch("builtins.print", lambda *args, **options: printed.append(" ".join(map(str, args)))):
+            alice.merged = {"runs/x": set()}
+            alice.merges(None, "runs/x", plan, [claim, forged])
+            self.assertEqual(printed, [], "a merge by someone not holding a close slot decides nothing")
+            alice.merges(None, "runs/x", plan, [claim, forged, real])
+        self.assertEqual(len(printed), 1)
+        self.assertRegex(printed[0], r"x round 0 merged: 0 unit\(s\), 0 dropped$")
+        self.assertNotIn("\x1b", "".join(printed))
+
+    def test_the_prompts_run_on_the_merge_as_this_machine_holds_it(self):
+        alice = self.joiner("alice", None)
+        merge = {"model": "waldo-x-r0000-merge-abc", "model_sha256": "d" * 64}
+        alice.run_waldo = unittest.mock.Mock(return_value=subprocess.CompletedProcess([], 0, json.dumps({"prompt": "hi", "result": {"text": "yo"}}) + "\n", ""))
+        with unittest.mock.patch("builtins.print"):
+            alice.chat(merge, ["hi"])
+            self.assertFalse(alice.run_waldo.called, "neither name is here: a closer's waldo-join answers them")
+            (alice.home / "models" / f"{merge['model']}-{'d' * 12}").mkdir(parents=True)
+            alice.chat(merge, ["hi"])
+        self.assertEqual(alice.run_waldo.call_args.args[3], f"{merge['model']}-{'d' * 12}", "fetched, a merge is kept under its name and hash")
+
+    def test_an_unforeseen_error_is_logged_and_retried_not_fatal(self):
+        alice = self.joiner("alice", None)
+        alice.turn = unittest.mock.Mock(side_effect=RuntimeError("boom"))
+        with unittest.mock.patch.object(waldo_join.time, "sleep") as slept, unittest.mock.patch("builtins.print"):
+            self.assertFalse(alice.guarded("ssh-ed25519 AAAA"))
+            self.assertFalse(alice.guarded("ssh-ed25519 AAAA"))
+        self.assertEqual([call.args[0] for call in slept.call_args_list], [0, 0])
+        self.assertIn("RuntimeError: boom", waldo_join.screen.log.path.read_text())
+        self.assertEqual(alice.errors, 2)
+
+    def test_it_doesnt_update_itself_with_an_upload_still_to_go(self):
+        alice = self.joiner("alice", None)
+        alice.update, alice.page = unittest.mock.Mock(), unittest.mock.Mock(side_effect=OSError("offline"))
+        alice.unsent = "runs/x"
+        with unittest.mock.patch.object(waldo_join, "UPDATE_EVERY", 0), unittest.mock.patch.object(waldo_join.time, "sleep"), \
+                unittest.mock.patch("builtins.print"):
+            alice.turn("ssh-ed25519 AAAA")
+            self.assertFalse(alice.update.called, "an exec would forget the upload")
+            alice.unsent = None
+            alice.turn("ssh-ed25519 AAAA")
+        self.assertTrue(alice.update.called)
+
+    def test_an_identity_cant_take_waldo_joins_own_directories(self):
+        args = argparse.Namespace(identity="python", email=None, throttle="0.5")
+        with unittest.mock.patch.dict(os.environ, HOME=os.path.join(self.tmp, "reserved")), \
+                unittest.mock.patch.object(waldo_join.sys.stdin, "isatty", return_value=False), unittest.mock.patch("builtins.print"):
+            with self.assertRaisesRegex(SystemExit, "give --identity"):
+                waldo_join.Answers(args).ask()

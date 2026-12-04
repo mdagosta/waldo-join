@@ -28,8 +28,11 @@ thermostat.
   clone of another repository with the same name.
 - The first time, it asks in the terminal for an identity name, an email for
   sign-offs (default `<identity>@waldo.invalid`), and a GPU throttle, explained
-  as a heat and fan budget; it checks for uv, waldo, a training runtime and the
-  disclosure provider waldo's exports need, and says how to set up what's missing. Answers are kept in `~/.waldo/join/`.
+  as a heat and fan budget, and, unless waldo already has one, the
+  disclosure provider file waldo's exports need. It fixes what it can: it
+  builds its own waldo (below), installs MLX into its own Python with uv and
+  puts that first on PATH for waldo's probe, and runs `waldo index pull` when
+  there's no index. Every stop ends in one command. Answers are kept in `~/.waldo/join/`.
 - Every record pins the run file, identities included
   ([waldo 0088](https://github.com/openwaldo/waldo/blob/main/docs/adr/0088-distributed-training-through-signed-records.md)),
   so membership changes between runs, not during one. A long training effort is
@@ -37,7 +40,27 @@ thermostat.
   merge (`base:`, pinned by hash), and the run url names the series.
   `waldo-join` prints the identity's public key, and the organizer adds it to
   the next segment's run file.
+- Each segment may have a sidecar beside its run file, `runs/<run>/waldo-join.yaml`
+  (join refuses unknown keys in the run file): `waldo:`, a commit on
+  `openwaldo/waldo` main that everyone in the segment runs, for gating and
+  provenance, and `prompts:`, which waldo-join answers with each round's merge
+  through `waldo model chat`, beside the loss change from the round's start;
+  `mode: raw` runs them as raw continuations. `provider:` names a provider
+  details file in the runs repo: who provides the model is the organizer's
+  call, so waldo-join configures it without asking, and uses waldo's example
+  until a segment names one.
+  The merge shown is the one join decides, a quorum of the close slots'
+  holders agreeing, so one contributor's record can't speak for the round.
+  waldo-join builds each commit once in `~/.waldo/join/waldo`, while getting
+  ready for the segment, and builds only commits on main, so a run file can't
+  point contributors at other code; `WALDO=` runs a developer's own build
+  instead. `relay.py next <series> --from <merge record>` writes the next
+  segment's run file and sidecar, stamping main's head, for the organizer to
+  review, commit, push and announce; it pins only a decided merge, and
+  checks the new files read back as written.
 - Until a segment lists it, `waldo-join` waits with the key line on screen.
+  A series that isn't announced yet is checked less often, from every minute
+  to every five, and every minute again once it is.
   While the current segment finishes, a newcomer's `waldo-join` gets ready for
   the next one: it downloads the latest merge (the next run file's `base:`),
   runs `waldo model forecast` on the run file as a preflight with the heat before
@@ -67,11 +90,28 @@ thermostat.
   if its sha256 matches. They're in a directory for now; a
   bucket can take its place.
 - It runs join for one identity, with the relay routing (0002) set for that
-  process only, and shows each pass's notable lines (the whole of it goes to
-  `~/.waldo/join/logs/`). Its thermostat is waldito's, for one identity: it
-  starts at half the throttle and moves join's live `gpu.throttle` with the
-  heat, read from macmon on a Mac and from `/sys/class/thermal` on Linux; where
-  there's no reading it says so and holds the throttle.
+  process only. The screen scrolls, one line per event, each fitted to the
+  terminal's width as it's written: milestones in columns (state, time, kind,
+  detail), and a status line (segment, round, units trained, what it's doing,
+  throttle, heat and fan, time in the pass, next check) at most every 5
+  minutes and only when it says something new; a narrow screen drops the
+  least useful fields first. States use herdr's symbols (`▶` working, `?`
+  needs you, `→` waiting, `✓` done, `!` failed), in truecolor unless the
+  output isn't a terminal or `NO_COLOR` is set. A record the relay has queued
+  is shown as queued, not refused. Everything, waldo-join's
+  lines, join's and the relay's answers, goes with a time and a source to one
+  log, `~/.waldo/join/logs/<identity>.log`, kept to five files of 10 MB.
+- Its thermostat is waldito's, for one identity: it starts at half the
+  throttle and moves join's live `gpu.throttle` with the heat, the higher of
+  the CPU's and GPU's from a few macmon samples on a Mac, `/sys/class/thermal`
+  on Linux. It steps only while a pass runs, and holds on readings under 20°C,
+  which are power-gated parts, not cool ones; where there's no reading it says
+  so and holds the throttle.
+- It updates itself: between passes, at most once an hour, it fetches
+  `mdagosta/waldo-join` main, runs the new version's `--check`, and only then
+  fast-forwards its checkout and execs it with the same arguments, carrying the
+  thermostat's level in the environment. A version that fails its check is
+  logged, and the old one keeps running.
 
 ## Consequences
 
