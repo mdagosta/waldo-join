@@ -26,8 +26,8 @@ Leave that clone as it is: it updates itself, and only a clean `main` can. To ru
 it onto your PATH, for example `ln -s ~/.waldo/join/waldo-join/waldo-join ~/bin/`.
 
 It needs Python 3.9 or later; macOS's own `/usr/bin/python3` will do. The first time it asks for
-your name in runs, an email for sign-offs and a GPU throttle, and prints a key line to send the
-organizer. The provider details in its model exports
+your name in runs, an email for sign-offs and a GPU throttle. Then it asks to join the series, or,
+if the series has no plan or turns it down, prints a key line to send the organizer. The provider details in its model exports
 ([docs/MODEL-EXPORTS.md](https://github.com/openwaldo/waldo/blob/main/docs/MODEL-EXPORTS.md)) are
 the organizer's, named by each segment; until one does, waldo's example. It builds its own waldo, installs MLX, routes its pushes
 through the relay for its own process only, and updates itself from this repository's main between
@@ -42,7 +42,7 @@ you or an agent to follow. `WALDO=<path>` runs your own waldo build instead.
 ./relay.py announce <series> runs/<run>             # organizer: a series' next segment, then finish <series> ends the one before
 ./relay.py next <series> --from <merge record>      # organizer: writes the next segment from a merge, for review
 ./client.py send                                    # signs a stand-in submission as alice and posts it
-./client.py check <clone of the runs repo>          # re-verifies every record
+./client.py check <clone of the runs repo>          # re-verifies every round's records
 make test                                           # races, batches and rebases against a local bare repo
 ```
 
@@ -56,6 +56,23 @@ compute, hours rather than minutes: the relay syncs every minute either way, and
 between merges is what moves a model, with the gates keeping it on course. Set each stage's
 `checkpoint_every` to about 15 minutes of steps, so a stop loses little; waldo-join shows the
 last save's time.
+
+A series can roll itself instead ([ADR 0004](docs/adr/0004-segments-roll-themselves.md)). The
+organizer pushes `series/<series>.yaml`, JSON signed with their own key
+(`ssh-keygen -Y sign -n waldo-join-series`), beside it as `.yaml.sig`:
+
+```
+{"kind": "waldo-join-series", "schema": 1, "series": "<series>", "version": 1, "organizer": "ssh-ed25519 AAAA...",
+ "early": 2, "admit": "anyone", "waldo": "main", "prompts": ["def hello():"], "mode": "raw"}
+```
+
+Newcomers' waldo-join then asks to join with a signed request, and the relay, once a segment's last
+round is decided, writes and announces the next one with them in it; a newcomer can end a segment
+early, once it has run `early` rounds. `admit` can list keys instead, `paused: true` stops it, and
+`drop` leaves identities out; raise `version` with each change. A rolled segment's first line names
+the merge it came from, and every waldo-join re-derives it before joining, so it can't be edited. A
+segment the organizer writes, the first or by `relay.py next` with the plan paused, they sign too:
+`ssh-keygen -Y sign -f <key> -n waldo-join-series runs/<run>/run.yaml runs/<run>/waldo-join.yaml`.
 
 `waldo-join` reaches the relay through `git-remote-relay`, beside it
 ([ADR 0002](docs/adr/0002-reach-the-relay-through-a-git-remote-helper.md)). The relay keeps its

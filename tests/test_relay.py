@@ -103,7 +103,7 @@ class World(unittest.TestCase):
         os.makedirs(state, exist_ok=True)
         clone = relay.Clone(self.runs, os.path.join(state, "clone"), "main")
         return relay.Relay(clone, clone, os.path.join(state, "queue.sqlite"), interval=60, now=lambda: self.clock,
-                           packages=relay.Directory(os.path.join(state, "packages")))
+                           packages=relay.Directory(os.path.join(state, "packages")), head=lambda: "a" * 40)
 
     def submit(self, path, text, signature, signoffs=("alice <alice@waldo.invalid>",)):
         return self.relay.submit(path, text, signature, list(signoffs))

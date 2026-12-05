@@ -13,6 +13,7 @@ import unittest.mock
 
 import yaml
 from test_relay import ROOT, RUN, World, git, relay, setUpModule, sign  # noqa: F401 (setUpModule runs here too)
+from test_series import public_key, signed_plan  # noqa: E402
 
 SEGMENT = "python-2"
 loader = importlib.machinery.SourceFileLoader("waldo_join", os.path.join(ROOT, "waldo-join"))
@@ -121,6 +122,133 @@ class WaldoJoinTest(World):
         git(self.tmp, "clone", "-q", self.runs, check)
         checked = subprocess.run([sys.executable, os.path.join(ROOT, "client.py"), "check", check], capture_output=True, text=True)
         self.assertEqual(checked.returncode, 0, checked.stdout)
+
+    def test_a_newcomer_asks_and_trains_in_the_segment_the_relay_rolls(self):
+        organizer = os.path.join(self.tmp, "organizer.key")
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", organizer], check=True)
+        for path, text in signed_plan(organizer, "python").items():
+            os.makedirs(os.path.join(self.tmp, "seed", "series"), exist_ok=True)
+            self.add_file(path, text)
+        keys = {}
+        for identity in ("alice", "bob"):
+            keys[identity] = os.path.join(self.tmp, "machines", identity, "home", ".waldo", "join", identity, "signing-key")
+            os.makedirs(os.path.dirname(keys[identity]))
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", keys[identity]], check=True)
+        self.add_run(SEGMENT, keys, "  store: file:///var/tmp/waldo-join\n  units:\n    u0: [TheAlgorithms/Python]\n  replicas: 2\n  closers: 1\n")
+        with open(os.path.join(self.tmp, "seed", "runs", SEGMENT, "run.yaml")) as file:  # the first segment is the organizer's, signed
+            self.add_file(f"runs/{SEGMENT}/run.yaml.sig", sign(file.read(), organizer, waldo_join.SERIES_NAMESPACE))
+        self.relay.announce("python", f"runs/{SEGMENT}")
+        machines = {identity: self.machine(identity) for identity in ("alice", "bob", "carol")}
+        following = waldo_join.next_name(SEGMENT)
+        self.until(lambda: "asked to join python; its next segment lists carol" in self.output(machines["carol"][0]), "carol to ask")
+        self.until(lambda: all(f"{following} round 0 merged" in self.output(root) for root, _ in machines.values()), "the rolled segment's round")
+        listed = waldo_join.identity_keys(waldo_join.join_block(self.relay.clone.git("show", f"origin/main:runs/{following}/run.yaml")))
+        self.assertEqual(list(listed), ["alice", "bob", "carol"])
+        self.assertIn("python's plan is signed by", self.output(machines["alice"][0]), "a reader re-derived it")
+        self.relay.finish("python")
+        for identity, (root, process) in machines.items():
+            self.assertEqual(process.wait(timeout=120), 0, self.output(root))
+        dave = self.joiner("dave", None)
+        clone = dave.clone(self.relay.page("python"))
+        self.assertIsNone(dave.rederive({"series": "python"}, clone, f"runs/{following}"))
+        dave.answers.saved["rederived"].clear()
+        git(os.path.join(self.tmp, "seed"), "pull", "-q", "origin", "main")
+        self.add_file(f"runs/{following}/run.yaml", self.relay.clone.text(f"runs/{following}/run.yaml").replace("    bob:\n", "    mallory:\n"))
+        subprocess.run(["git", "-C", str(clone), "fetch", "-q"], check=True)
+        self.assertRegex(dave.rederive({"series": "python"}, clone, f"runs/{following}") or "", "doesn't re-derive", "an identity no request signed")
+
+    def test_a_segment_marked_to_end_early_starts_nothing_past_its_round_and_newer_rules_mean_update_first(self):
+        self.add_run(SEGMENT, self.keys, "  closers: 1\n")
+        self.relay.announce("python", f"runs/{SEGMENT}")
+        alice = self.joiner("alice", None)
+        public = public_key(self.keys["alice"])
+        alice.run_pass = lambda *args: self.fail("no step in a segment that ended")
+        self.signed(f"runs/{SEGMENT}/rounds/round-0000/claims/close-1.yaml", {"kind": "waldo-join-claim", "schema": 1, "run": SEGMENT,
+                                                                             "round": 0, "slot": "close-1", "attempt": 1, "identity": "alice"}, "alice")
+        self.signed(f"runs/{SEGMENT}/rounds/round-0000/merges/alice.yaml", {"kind": "waldo-join-merge", "schema": 1, "run": SEGMENT,
+                                                                           "round": 0, "identity": "alice", "model_sha256": "a" * 64}, "alice")
+        with self.relay.lock:
+            self.relay.db.execute("UPDATE segments SET ends_after = 0")
+        with unittest.mock.patch("builtins.print"):
+            self.assertFalse(alice.turn(public))
+            self.assertIn("ends after round 0, for a newcomer", alice.noted)
+            updates = []
+            alice.update = lambda: updates.append(1)
+            with unittest.mock.patch.object(waldo_join, "PROTOCOL", 0):
+                alice.turn(public)
+                alice.turn(public)
+        self.assertEqual(updates, [1], "an update at once, then every 5 minutes")
+        self.assertIn("follows rules newer than this waldo-join's", alice.noted)
+
+    def planned_series(self, **fields):
+        organizer = os.path.join(self.tmp, "organizer.key")
+        if not os.path.exists(organizer):
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", organizer], check=True)
+        os.makedirs(os.path.join(self.tmp, "seed", "series"), exist_ok=True)
+        for path, text in signed_plan(organizer, "python", **fields).items():
+            self.add_file(path, text)
+        return organizer
+
+    def test_in_a_planned_series_a_segment_the_relay_didnt_roll_needs_the_organizers_signature(self):
+        organizer = self.planned_series()
+        self.add_run(SEGMENT, self.keys, "  closers: 1\n")
+        self.relay.announce("python", f"runs/{SEGMENT}")
+        dave = self.joiner("dave", None)
+        clone = dave.clone(self.relay.page("python"))
+        with unittest.mock.patch("builtins.print"):
+            self.assertRegex(dave.rederive({"series": "python"}, clone, f"runs/{SEGMENT}") or "", "organizer didn't sign it")
+            with open(os.path.join(self.tmp, "seed", "runs", SEGMENT, "run.yaml")) as file:
+                self.add_file(f"runs/{SEGMENT}/run.yaml.sig", sign(file.read(), organizer, waldo_join.SERIES_NAMESPACE))
+            subprocess.run(["git", "-C", str(clone), "fetch", "-q"], check=True)
+            self.assertIsNone(dave.rederive({"series": "python"}, clone, f"runs/{SEGMENT}"))
+
+    def test_an_older_plan_put_back_is_refused(self):
+        self.planned_series(version=2)
+        self.planned_series(version=1)
+        self.add_run(SEGMENT, self.keys, "  closers: 1\n")
+        self.relay.announce("python", f"runs/{SEGMENT}")
+        dave = self.joiner("dave", None)
+        clone = dave.clone(self.relay.page("python"))
+        self.assertEqual(dave.planned(clone, "python", "origin/HEAD"), (None, "it's version 1, put back after version 2"))
+
+    def test_a_refused_newcomer_sees_the_key_line_once_and_asks_again_only_after_10_minutes(self):
+        self.planned_series(admit=[public_key(self.keys["alice"])])
+        self.add_run(SEGMENT, self.keys, "  closers: 1\n")
+        self.relay.announce("python", f"runs/{SEGMENT}")
+        carol = self.joiner("carol", None)
+        carol.update = lambda: None
+        urlopen = waldo_join.urllib.request.urlopen
+        with unittest.mock.patch("builtins.print") as printed, unittest.mock.patch.object(waldo_join.urllib.request, "urlopen", wraps=urlopen) as opened:
+            public = carol.enroll()
+            for _ in range(3):
+                self.assertFalse(carol.turn(public))
+        self.assertEqual(sum(f"key: {public}" in str(call) for call in printed.call_args_list), 1, "the key line, once")
+        self.assertEqual(sum(getattr(call.args[0], "method", None) == "POST" for call in opened.call_args_list), 1, "one request")
+        self.assertRegex(carol.refused[1], "python refused the request")
+
+    def test_a_rolled_segment_cant_take_waldo_back(self):
+        self.planned_series()
+        self.add_run(SEGMENT, self.keys, f"  closers: 1\n  rounds: {{pretrain: 1}}\n  base: {{model: old, url: 'file:///s/old', model_sha256: {'e' * 64}, "
+                                         f"files: {{model.safetensors: {'e' * 64}}}}}\n")
+        self.add_file(f"runs/{SEGMENT}/waldo-join.yaml", f"waldo: {'b' * 40}\nprompts:\n")
+        rounds = f"runs/{SEGMENT}/rounds/round-0000"
+        self.signed(f"{rounds}/claims/close-1.yaml", {"kind": "waldo-join-claim", "schema": 1, "run": SEGMENT, "round": 0, "slot": "close-1",
+                                                      "attempt": 1, "identity": "alice"}, "alice")
+        self.signed(f"{rounds}/merges/alice.yaml", {"kind": "waldo-join-merge", "schema": 1, "run": SEGMENT, "round": 0, "identity": "alice",
+                                                    "model": "m0", "url": "file:///s/m0", "model_sha256": "a" * 64,
+                                                    "files": {"model.safetensors": "a" * 64}}, "alice")
+        self.relay.announce("python", f"runs/{SEGMENT}")
+        following = f"runs/{waldo_join.next_name(SEGMENT)}"
+        with unittest.mock.patch("builtins.print"):
+            self.relay.rolls()
+        self.assertEqual(self.relay.page("python")["run"], following)
+        dave = self.joiner("dave", None)
+        clone = dave.clone(self.relay.page("python"))
+        dave.builds.descends = lambda old, new: False
+        with unittest.mock.patch("builtins.print"):
+            self.assertRegex(dave.rederive({"series": "python"}, clone, following) or "", "takes waldo back from bbbbbbb to aaaaaaa")
+            dave.builds.descends = lambda old, new: (old, new) == ("b" * 40, "a" * 40)
+            self.assertIsNone(dave.rederive({"series": "python"}, clone, following))
 
     def test_a_machine_without_a_disclosure_provider_stops_before_joining(self):
         self.relay.announce("python", f"runs/{RUN}")
@@ -282,10 +410,11 @@ class WaldoJoinTest(World):
         alice = self.joiner("alice", None)
         alice.args.url, alice.wait, slept = f"{self.url}runs/nothing-yet", 60, []
         with unittest.mock.patch.object(waldo_join.time, "sleep", slept.append), unittest.mock.patch("builtins.print"):
+            public = alice.enroll()
             for _ in range(5):
-                self.assertFalse(alice.turn("ssh-ed25519 AAAA"))
+                self.assertFalse(alice.turn(public))
             self.relay.announce("nothing-yet", f"runs/{RUN}")
-            alice.turn("ssh-ed25519 AAAA")
+            alice.turn(public)
         self.assertEqual(slept, [60, 120, 240, 300, 300, 60], "60s, about 5 minutes, then 60s once it's there")
 
     def test_the_log_rotates(self):
@@ -534,7 +663,7 @@ class WaldoJoinTest(World):
         text = ("join:\n  base:\n    model: old\n    url: file:///s/old\n    model_sha256: aa\n    files:\n      a.bin: aa\n      b.bin: bb\n"
                 "  name: seg-1\n  replicas: 2\n  store: file:///s\n")
         base = {"model": "new", "url": "file:///s/new", "model_sha256": "b" * 64, "files": {"model.safetensors": "b" * 64}}
-        written = yaml.load(relay.renamed(text, "seg-2", base), Loader=relay.Unique)
+        written = yaml.load(waldo_join.rebased(text, "seg-2", base), Loader=relay.Unique)
         self.assertEqual(written, {"join": {"base": base, "name": "seg-2", "replicas": 2, "store": "file:///s"}})
         with self.assertRaises(yaml.YAMLError):
             yaml.load("join:\n  name: a\n  name: b\n", Loader=relay.Unique)
@@ -597,3 +726,55 @@ class WaldoJoinTest(World):
                 unittest.mock.patch.object(waldo_join.sys.stdin, "isatty", return_value=False), unittest.mock.patch("builtins.print"):
             with self.assertRaisesRegex(SystemExit, "give --identity"):
                 waldo_join.Answers(args).ask()
+
+
+def merged(round_number, passed=None, identity="alice"):
+    gate = {} if passed is None else {"gate": {"passed": passed}}
+    return [{"kind": "waldo-join-claim", "round": round_number, "slot": "close-1", "attempt": 1, "identity": identity},
+            {"kind": "waldo-join-merge", "round": round_number, "identity": identity, "model_sha256": f"{round_number}" * 64, **gate}]
+
+
+# The rule the relay writes a segment by and every reader re-derives it with (ADR 0004).
+class RuleTest(unittest.TestCase):
+    RUN = ("kind: waldo-model-compose\n# py-live-3: the third segment\njoin:\n  name: py-live-3  # live-3\n  closers: 1\n"
+           "  base: {model: old, url: file:///s/old, model_sha256: aa, files: {model.safetensors: aa}}\n"
+           "  rounds: {pretrain: 1, posttrain: 2}\n  gates:\n  - after: posttrain\n    heldout_loss_at_most: 0.5\n    extra_rounds: 1\n"
+           "  identities:\n    alice:\n      key: ssh-ed25519 AAAA\n      hf: alice\n")
+
+    def test_gates_read_in_block_and_flow_style(self):
+        self.assertEqual(waldo_join.gate_rounds(self.RUN), {"posttrain": 1})
+        self.assertEqual(waldo_join.gate_rounds("join:\n  name: a\n  gates:\n    - after: pretrain\n      extra_rounds: 2\n"
+                                                "    - extra_rounds: 4\n      after: posttrain\n  units: {u: [a]}\n"), {"pretrain": 2, "posttrain": 4})
+        self.assertEqual(waldo_join.gate_rounds("join:\n  gates: [{after: pretrain, extra_rounds: 3}]\n"), {"pretrain": 3})
+        self.assertEqual(waldo_join.gate_rounds("other:\n  gates:\n  - after: pretrain\njoin:\n  name: a\n"), {})
+
+    def test_a_segment_ends_on_its_last_round_with_a_gates_extra_rounds(self):
+        end = lambda records: (lambda found: found and found[0])(waldo_join.segment_end(self.RUN, records))
+        self.assertIsNone(end(merged(0) + merged(1)), "round 2 is the gate's, undecided")
+        self.assertEqual(end(merged(0) + merged(1) + merged(2, passed=True)), 2)
+        self.assertIsNone(end(merged(0) + merged(1) + merged(2, passed=False)), "the gate failed: one more round")
+        self.assertEqual(waldo_join.segment_end(self.RUN, merged(0) + merged(1) + merged(2, passed=False) + merged(3, passed=False))[::2],
+                         (3, True), "the extra round failed too: the run stops there")
+        unbased = "join:\n  name: a\n  rounds: {pretrain: 2}\n  closers: 1\n"
+        self.assertEqual(waldo_join.segment_end(unbased, merged(0) + merged(1) + merged(2))[0], 2, "a bootstrap round first")
+
+    def test_the_next_run_file_is_renamed_rebased_and_lists_its_identities(self):
+        base = {"model": "true", "url": "file:///s/new", "model_sha256": "1e5" * 21 + "0", "files": {"model.safetensors": "b" * 64}}
+        identities = {"alice": "ssh-ed25519 AAAA", "bob": "ssh-ed25519 BBBB"}
+        text = waldo_join.roll(self.RUN, "py-live-4", base, identities, "py-live-4: rolled from round 2")
+        relay.rebuilt(self.RUN, text, "py-live-4", base, identities)
+        self.assertTrue(text.startswith("# py-live-4: rolled from round 2\nkind: waldo-model-compose\njoin:\n  name: py-live-4\n"))
+        self.assertIn("  gates:\n  - after: posttrain\n", text, "the rest as it was")
+        kept = waldo_join.roll("# my-py-live-3 data\n# py-live-3.\n" + self.RUN, "py-live-4", base, identities, "py-live-4")
+        self.assertIn("# my-py-live-3 data\n", kept, "only whole names")
+        self.assertNotIn("# py-live-3.", kept)
+        self.assertEqual(waldo_join.identity_keys(waldo_join.join_block(text)), identities)
+        with self.assertRaisesRegex(ValueError, "renamed and rebased"):
+            relay.rebuilt(self.RUN, text.replace("BBBB", "CCCC"), "py-live-4", base, identities)
+        unlisted = waldo_join.roll("join:\n  name: seg\n  closers: 1\n", "seg2", base, {"alice": "k"}, "seg2")
+        relay.rebuilt("join:\n  name: seg\n  closers: 1\n", unlisted, "seg2", base, {"alice": "k"})
+
+    def test_a_plain_scalar_reads_back_as_the_same_string(self):
+        for value in ["yes", "No", "~", "null", "1e5", "0x1f", "0o17", "0b101", "-0x1", "1:30", "2026-12-05", "2026-12-05T01:00:00Z", "0123", "+1", "a:", "a: b",
+                      "file:///s/x", "py-live-4", "a" * 64, "1" * 64, "ssh-ed25519 AAAA", "#x", "x #y", " ", ".inf"]:
+            self.assertEqual(yaml.safe_load(f"key: {waldo_join.plain(value)}\n"), {"key": value}, value)

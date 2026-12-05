@@ -21,8 +21,14 @@ from pathlib import Path
 
 NAMESPACE = "waldo-join"
 PACKAGE_NAMESPACE = "waldo-join-package"
+SERIES_NAMESPACE, REQUEST_NAMESPACE = "waldo-join-series", "waldo-join-request"
+PROTOCOL = 1  # the rules this waldo-join follows; a relay's page asking for more means update before the next step (ADR 0004)
+KEY = re.compile(r"ssh-[a-z0-9-]+ [A-Za-z0-9+/]+=*")
+EMAIL = re.compile(r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~.-]+@[A-Za-z0-9.-]+")
+RECORD = re.compile(r"runs/([a-z0-9][a-z0-9._-]{0,63})/rounds/round-([0-9]{4})/(claims|submissions|merges)/([A-Za-z0-9._-]+)\.yaml")
+RECORD_KINDS = {"claims": "waldo-join-claim", "submissions": "waldo-join-submission", "merges": "waldo-join-merge"}
 IDENTITY = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
-RESERVED = {"logs", "python", "waldo"}
+RESERVED = {"logs", "python", "waldo", "waldo-join"}
 FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 FLOW_SCALAR = re.compile(r'''\s*(?:"([^"]*)"|'([^']*)'|((?:[^,{}\[\]:]|:(?![\s,}\]]|$))*))''')
@@ -324,6 +330,201 @@ def decided(records, plan, round_number):
     return None
 
 
+def gate_rounds(text):
+    listed = join_block(text).get("gates")
+    items, item, in_join, child, inside, marker = [], None, False, None, False, None
+    for line in [] if isinstance(listed, list) else (uncomment(line) for line in (text or "").splitlines()):
+        indent, body = len(line) - len(line.lstrip()), line.strip()
+        if not body or body.startswith("#"):
+            continue
+        if indent == 0:
+            in_join, inside = body.startswith("join:"), False
+            continue
+        child = indent if in_join and child is None else child
+        if not in_join or indent < child or indent == child and not body.startswith("-"):
+            inside = in_join and indent == child and body.startswith("gates:")
+            continue
+        if inside and body.startswith("-") and indent == (marker if marker is not None else indent):
+            marker, item = indent, {}
+            items.append(item)
+            body = body[1:].strip()
+        key, _, value = body.partition(":")
+        if inside and item is not None and key.strip() in ("after", "extra_rounds"):
+            item[key.strip()] = scalar(value.strip())
+    found = {}
+    for gate in listed if isinstance(listed, list) else items:
+        extra = str(gate.get("extra_rounds") or "0") if isinstance(gate, dict) else ""
+        if isinstance(gate, dict) and gate.get("after") in ("pretrain", "posttrain") and extra.isdigit():
+            found[gate["after"]] = int(extra)
+    return found
+
+
+# The round a segment ends on, as join's Schedule finds it from decided merges: (round, stopped), or None while a gate's is open.
+def last_round(block, gates, merges):
+    rounds = block.get("rounds") if isinstance(block.get("rounds"), dict) else {}
+    slots = 0 if block.get("base") else 1
+    for stage in ("pretrain", "posttrain"):
+        count = int(rounds.get(stage)) if str(rounds.get(stage, "")).isdigit() else 0
+        slots, added = slots + count, 0
+        while stage in gates and count:
+            if slots - 1 not in merges:
+                return None
+            gate = merges[slots - 1].get("gate")
+            if isinstance(gate, dict) and gate.get("passed") is True:
+                break
+            if added == gates[stage]:
+                return slots - 1, True
+            slots, added = slots + 1, added + 1
+    return slots - 1, False
+
+
+def segment_end(text, records):
+    block, rounds = join_block(text), {record.get("round") for record in records if number(record.get("round")) is not None}
+    merges = {round_number: merge for round_number in rounds if (merge := decided(records, block, round_number))}
+    end = last_round(block, gate_rounds(text), merges)
+    return (end[0], merges[end[0]], end[1]) if end and end[0] in merges else None
+
+
+YAML_WORDS = {"y", "n", "yes", "no", "true", "false", "on", "off", "null", "~"}
+
+
+def quoted(text):
+    escape = lambda char: {'"': '\\"', "\\": "\\\\"}.get(char) or (f"\\u{ord(char):04x}" if ord(char) < 0x10000 else f"\\U{ord(char):08x}")
+    return '"' + "".join(char if char.isprintable() and char not in '"\\' else escape(char) for char in text) + '"'
+
+
+# A scalar plain when YAML can only read it back as this string; quoted when it could be a number, a word like yes, or a date.
+def plain(value):
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/:+-]*", value) and not value.endswith(":") and value.lower() not in YAML_WORDS \
+            and not re.fullmatch(r"[-+0-9_.:eE]+|[-+]?0[xob][0-9a-fA-F_]+|[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}.*", value):
+        return value
+    return quoted(value)
+
+
+# The run file's text with the join block's name, base and (given) identities replaced; the rest, comments included, as it was.
+def rebased(text, name, base, identities=None):
+    lines = text.splitlines()
+    start = next((index for index, line in enumerate(lines) if re.match(r"join:\s*(#.*)?$", line)), None)
+    if start is None:
+        raise ValueError("the run file has no join block")
+    end = next((index for index in range(start + 1, len(lines)) if lines[index][:1] not in ("", " ", "#")), len(lines))
+    indent = min(len(line) - len(line.lstrip()) for line in lines[start + 1:end] if line.strip() and not line.lstrip().startswith("#"))
+    pad = " " * indent
+
+    def field(key):
+        first = next((index for index in range(start + 1, end) if re.match(rf"{pad}{key}:(\s|$)", lines[index])), None)
+        past = first + 1 if first is not None else None
+        for index in range(first + 1, end) if first is not None else ():
+            if lines[index].strip() and not lines[index].lstrip().startswith("#"):
+                if len(lines[index]) - len(lines[index].lstrip()) <= indent:
+                    break
+                past = index + 1
+        return first, past
+
+    def put(key, block, after):
+        nonlocal end
+        first, past = field(key)
+        lines[first if first is not None else after:past if first is not None else after] = block
+        end += len(block) - (past - first if first is not None else 0)
+
+    named, after = field("name")
+    if named is None:
+        raise ValueError("the run file's join block has no name")
+    lines[named:after] = [f"{pad}name: {plain(name)}"]
+    end -= after - named - 1
+    block = [f"{pad}base:"] + [f"{pad}  {key}: {plain(base[key])}" for key in ("model", "url", "model_sha256")]
+    put("base", block + [f"{pad}  files:"] + [f"{pad}    {plain(file)}: {plain(digest)}"
+                                              for file, digest in sorted(base["files"].items(), key=lambda item: item[0].lower())], named + 1)
+    if identities is not None:
+        put("identities", [f"{pad}identities:"] + [line for identity, key in identities.items()
+                                                    for line in (f"{pad}  {plain(identity)}:", f"{pad}    key: {plain(key)}")], end)
+    return "\n".join(lines) + "\n"
+
+
+# The next segment's run file, headed by where it came from; full-line comments naming the series' segments described the old one.
+def roll(text, name, base, identities, header):
+    old = str(join_block(text).get("name") or "")
+    stem = re.sub(r"[0-9]+$", "", old)
+    named = re.compile(r"(?<![A-Za-z0-9._-])" + re.escape(stem) + (r"[0-9]+" if stem != old else "") + r"(?![A-Za-z0-9_-])")
+    written = rebased(text, name, base, identities)
+    return f"# {header}\n" + "".join(line for line in written.splitlines(keepends=True)
+                                     if not (line.lstrip().startswith("#") and old and named.search(line)))
+
+
+def next_name(last):
+    number = re.fullmatch(r"(.*?)([0-9]+)", last)
+    return f"{number[1]}{int(number[2]) + 1:0{len(number[2])}d}" if number else f"{last}-2"
+
+
+def newcomers(plan, requests, block):
+    listed, drop = identity_keys(block), set(plan.get("drop") or [])
+    return {identity: record for identity, record in sorted(requests.items())
+            if identity not in listed and identity not in drop and admitted(plan, record["key"])}
+
+
+# The segment after `last` as the relay writes it and every reader re-derives it (ADR 0004); None if it can't end there.
+def rolled(last, text, old_sidecar, records, plan, requests, round_number, waldo):
+    block = join_block(text)
+    coming, merge, end = newcomers(plan, requests, block), decided(records, block, round_number), segment_end(text, records)
+    if plan.get("paused") or not merge or end and end[2]:
+        return None
+    rounds = {record.get("round") for record in records if number(record.get("round")) is not None}
+    latest = max((other for other in rounds if decided(records, block, other)), default=None)
+    gate = merge.get("gate")
+    # An early end keeps every decided round, and never takes a merge its gate refused.
+    early = coming and round_number + 1 >= plan["early"] and round_number == latest and (end is None or round_number < end[0]) \
+        and (gate is None or isinstance(gate, dict) and gate.get("passed") is True)
+    if not (end and end[0] == round_number or early):
+        return None
+    base = pinned_base(merge)
+    if not base:
+        return None
+    name, path = next_name(Path(last).name), f"{last}/rounds/round-{round_number:04d}/merges/{merge.get('identity')}.yaml"
+    identities = {identity: key for identity, key in identity_keys(block).items() if identity not in (plan.get("drop") or [])}
+    identities.update((identity, record["key"]) for identity, record in coming.items())
+    old = sidecar(old_sidecar)
+    kept = {"mode": plan.get("mode") or old["mode"], "provider": plan.get("provider") or old["provider"]}
+    kept = {key: value for key, value in kept.items() if value and value != "chat"}
+    written = roll(text, name, base, identities, f"{name}: rolled by the relay from {path}")
+    read = join_block(written)
+    if (read.get("name"), read.get("base"), identity_keys(read)) != (name, base, identities):
+        return None  # the run file's layout defeats the rewrite; the organizer writes this segment
+    return (f"runs/{name}", written, sidecar_text(name, waldo, plan["prompts"] if plan.get("prompts") is not None else old["prompts"], kept),
+            path, coming, {"name": name, "base": base, "identities": identities})
+
+
+def pinned_base(merge):
+    base = {key: merge.get(key) for key in ("model", "url", "model_sha256", "files")}
+    files = base["files"] if isinstance(base["files"], dict) else {}
+    if not all(isinstance(base[key], str) for key in ("model", "url")) or not SHA256.fullmatch(str(base["model_sha256"])) or not files \
+            or not all(FILE.fullmatch(str(file)) and SHA256.fullmatch(str(digest)) for file, digest in files.items()):
+        return None
+    return base
+
+
+def sidecar_text(name, waldo, prompts, kept):
+    return (f"# waldo-join's, beside run.yaml: everyone in {name} runs this waldo, and sees these prompts answered after each merge.\n"
+            f"waldo: {waldo}\n" + "".join(f"{key}: {quoted(value)}\n" for key, value in kept.items())
+            + "prompts:\n" + "".join(f"  - {quoted(prompt)}\n" for prompt in prompts))
+
+
+def misplaced(path, record, name):
+    match = RECORD.fullmatch(path)
+    if not match:
+        return "not a record path: runs/<run>/rounds/round-NNNN/{claims,submissions,merges}/<name>.yaml"
+    run, round_number, kind, file = match.groups()
+    if record.get("kind") != RECORD_KINDS[kind]:
+        return f"a record under {kind}/ must be kind {RECORD_KINDS[kind]}"
+    if record.get("run") != (name or run) or record.get("round") != int(round_number):
+        return "the record's run or round doesn't match its path"
+    identity = record.get("identity")
+    if kind == "claims":
+        expected = f"{record.get('slot')}" + ("" if record.get("attempt") == 1 else f".{record.get('attempt')}")
+    else:
+        expected = identity if kind == "merges" else f"{record.get('unit')}-{identity}"
+    return None if file == expected else f"this {kind[:-1]} by {identity} is named {expected}.yaml"
+
+
 def ssh_verify(identity, key, data, signature, namespace=NAMESPACE):
     with tempfile.TemporaryDirectory() as directory:
         signers, sig = Path(directory, "signers"), Path(directory, "sig")
@@ -339,6 +540,53 @@ def ssh_sign(key, text, namespace):
         path.write_text(text)
         subprocess.run(["ssh-keygen", "-Y", "sign", "-f", str(key), "-n", namespace, str(path)], check=True, capture_output=True)
         return Path(str(path) + ".sig").read_text()
+
+
+def loaded(text):
+    try:
+        found = json.loads(text or "")
+    except ValueError:
+        return None
+    return found if isinstance(found, dict) else None
+
+
+# A series plan, series/<series>.yaml: JSON its organizer signs (ADR 0004). (plan, None), or (None, why it's refused).
+def series_plan(text, signature, series, organizer=None):
+    plan = loaded(text)
+    if not plan or plan.get("kind") != "waldo-join-series" or plan.get("series") != series:
+        return None, f"it isn't a waldo-join-series plan for {series}"
+    key = plan.get("organizer")
+    if not (isinstance(key, str) and KEY.fullmatch(key)) or organizer and key != organizer:
+        return None, "its organizer isn't the key the series was first planned with"
+    if not ssh_verify("organizer", key, text.encode(), signature or "", SERIES_NAMESPACE):
+        return None, "its signature doesn't verify against its organizer's key"
+    admit, drop, prompts = plan.get("admit", "anyone"), plan.get("drop", []), plan.get("prompts")
+    checks = [isinstance(plan.get("version"), int) and not isinstance(plan.get("version"), bool) and plan["version"] >= 1,
+              isinstance(plan.get("early"), int) and not isinstance(plan.get("early"), bool) and plan["early"] >= 1,
+              admit == "anyone" or isinstance(admit, list) and all(isinstance(item, str) and KEY.fullmatch(item) for item in admit),
+              isinstance(plan.get("paused", False), bool), plan.get("waldo", "main") == "main" or bool(COMMIT.fullmatch(str(plan.get("waldo")))),
+              prompts is None or isinstance(prompts, list) and all(isinstance(item, str) for item in prompts),
+              plan.get("mode") in (None, "chat", "raw"), plan.get("provider") is None or bool(REPO_PATH.fullmatch(str(plan["provider"]))),
+              isinstance(drop, list) and all(isinstance(item, str) and IDENTITY.fullmatch(item) for item in drop)]
+    if not all(checks):
+        return None, "it needs a version and early (each 1 or more), and admit, paused, waldo, prompts, mode, provider and drop as ADR 0004 gives them"
+    return plan, None
+
+
+def admitted(plan, key):
+    return plan.get("admit", "anyone") == "anyone" or key in plan["admit"]
+
+
+def join_request(text, signature, series, identity):
+    record = loaded(text)
+    if not record or record.get("kind") != "waldo-join-request" or record.get("series") != series or record.get("identity") != identity:
+        return None, f"it isn't a waldo-join-request from {identity} to {series}"
+    if not (IDENTITY.fullmatch(identity) and identity not in RESERVED and isinstance(record.get("key"), str) and KEY.fullmatch(record["key"])
+            and isinstance(record.get("email"), str) and EMAIL.fullmatch(record["email"]) and isinstance(record.get("created_at"), str)):
+        return None, "it needs an identity, an ssh key, an email and a time"
+    if not ssh_verify(identity, record["key"], text.encode(), signature or "", REQUEST_NAMESPACE):
+        return None, "its signature doesn't verify against the key it names"
+    return record, None
 
 
 def sha256_file(path):
@@ -463,6 +711,10 @@ class Builds:
         full = self.git("rev-parse", "-q", "--verify", f"{commit}^{{commit}}").stdout.strip()
         return full if full and self.git("merge-base", "--is-ancestor", full, "origin/main").returncode == 0 else None
 
+    def descends(self, old, new):
+        self.fetch()
+        return self.git("merge-base", "--is-ancestor", old, new).returncode == 0
+
     def latest(self):
         built = sorted((self.root / "bin").glob("waldo-*[0-9a-f]"), key=lambda path: path.stat().st_mtime)
         return built[-1].name.removeprefix("waldo-") if built else None
@@ -516,7 +768,7 @@ class Joiner:
         self.training = threading.Event()
         self.reading, self.doing, self.where, self.missing, self.updated = None, "starting", "", 0.0, time.monotonic()
         self.symbol, self.passing, self.next_check, self.reported, self.shown = "▶", None, 0.0, None, None
-        self.unit, self.saved = "", None
+        self.unit, self.saved, self.key_line, self.checked_update, self.refused = "", None, "", 0.0, None
         self.prepared, self.noted, self.failures, self.errors, self.completed, self.unsent = None, None, 0, 0, None, None
         self.started = subprocess.run(["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
 
@@ -585,9 +837,41 @@ class Joiner:
             self.home.mkdir(parents=True, exist_ok=True)
             subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"waldo {self.identity}", "-f", str(self.key)], check=True)
         public = " ".join(Path(str(self.key) + ".pub").read_text().split()[:2])
-        text = f"for the organizer, to add under join.identities in a segment's run file:\n    {self.identity}:\n      key: {public}"
-        screen.note(text) if self.restarted else say(text, "enroll", whole=True)
+        self.key_line = f"for the organizer, to add under join.identities in a segment's run file:\n    {self.identity}:\n      key: {public}"
+        screen.note(self.key_line)
         return public
+
+    # True once the relay has the request (ADR 0004); else why the key line shows instead ("" with no plan), or None to wait.
+    def ask_to_join(self, page, public):
+        asked = self.answers.saved.setdefault("requested", {})
+        if asked.get(self.args.url) == public:
+            return True
+        if self.refused and time.monotonic() - self.refused[0] < 600:
+            return self.refused[1]
+        status, answer = 404, {}
+        if isinstance(page.get("requests"), str) and isinstance(page.get("series"), str):
+            text = json.dumps({"kind": "waldo-join-request", "schema": 1, "series": page["series"], "identity": self.identity, "key": public,
+                               "email": self.email, "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, indent=2) + "\n"
+            body = json.dumps({"series": page["series"], "record": text, "signature": ssh_sign(self.key, text, REQUEST_NAMESPACE)}).encode()
+            request = urllib.request.Request(page["requests"], data=body, headers={"Content-Type": "application/json"}, method="POST")
+            try:
+                with urllib.request.urlopen(request, timeout=60) as response:
+                    status, answer = response.status, loaded(response.read().decode(errors="replace")) or {}
+            except urllib.error.HTTPError as error:
+                status, answer = error.code, loaded(error.read().decode(errors="replace")) or {}
+            except OSError as error:
+                return screen.note(f"join request: {error}; asking again")
+        screen.note(f"join request: {status} {answer}")
+        if status == 201:
+            asked[self.args.url] = public
+            self.answers.save()
+            say(f"asked to join {page['series']}; its next segment lists {self.identity}", "enroll")
+            return True
+        why = "" if status == 404 else f"{page.get('series')} refused the request: {printable(answer.get('error'))}"
+        self.refused = (time.monotonic(), None if status == 409 else why)
+        if status == 409:
+            self.note(why, "error")
+        return self.refused[1]
 
     def page(self):
         return json.loads(get(self.args.url))
@@ -612,27 +896,30 @@ class Joiner:
             subprocess.run(["git", "-C", str(directory), "remote", "set-head", "origin", "--auto"], capture_output=True)  # cloned empty
         return directory
 
-    def show(self, clone, path):
-        shown = subprocess.run(["git", "-C", str(clone), "show", f"origin/HEAD:{path}"], capture_output=True)
+    def show(self, clone, path, at="origin/HEAD"):
+        shown = subprocess.run(["git", "-C", str(clone), "show", f"{at}:{path}"], capture_output=True)
         return shown.stdout.decode() if shown.returncode == 0 else None
 
     def plan(self, clone, run):
         text = self.show(clone, f"{run}/run.yaml")
         return join_block(text) if text else {}
 
-    def records(self, clone, run, plan):
-        keys = identity_keys(plan)
-        listed = subprocess.run(["git", "-C", str(clone), "ls-tree", "-r", "--name-only", "origin/HEAD", "--", f"{run}/rounds"],
-                                capture_output=True, text=True).stdout.split()
+    def listing(self, clone, directory, at="origin/HEAD"):
+        return subprocess.run(["git", "-C", str(clone), "ls-tree", "-r", "--name-only", at, "--", directory],
+                              capture_output=True, text=True).stdout.split()
+
+    def records(self, clone, run, plan, at="origin/HEAD"):
+        keys, name = identity_keys(plan), plan.get("name") or Path(run).name
         good, bad = [], []
-        for path in (path for path in listed if path.endswith(".yaml")):
-            data, signature = self.show(clone, path), self.show(clone, path + ".sig")
+        for path in (path for path in self.listing(clone, f"{run}/rounds", at) if path.endswith(".yaml")):
+            data, signature = self.show(clone, path, at), self.show(clone, path + ".sig", at)
             try:
                 record = json.loads(data or "")
             except ValueError:
                 record = {}
             identity = record.get("identity") if isinstance(record, dict) else None
-            if signature and isinstance(identity, str) and keys.get(identity) and self.verify(identity, keys[identity], data, signature):
+            if signature and isinstance(identity, str) and keys.get(identity) and misplaced(path, record, name) is None \
+                    and self.verify(identity, keys[identity], data, signature):
                 good.append(record)
             else:
                 bad.append(path)
@@ -733,6 +1020,69 @@ class Joiner:
             return 0
         partial.replace(path)
         return 1
+
+    def planned(self, clone, series, at):
+        path, organizers = f"series/{series}.yaml", self.answers.saved.setdefault("organizers", {})
+        text = self.show(clone, path, at)
+        if text is None:
+            return None, None
+        plan, why = series_plan(text, self.show(clone, path + ".sig", at), series, organizers.get(self.args.url))
+        if not plan:
+            return None, why
+        commits = subprocess.run(["git", "-C", str(clone), "log", "--format=%H", at, "--", path, path + ".sig"], capture_output=True,
+                                 text=True).stdout.split()
+        older = [series_plan(self.show(clone, path, commit), self.show(clone, path + ".sig", commit), series, plan["organizer"])[0] for commit in commits]
+        newest = max([found["version"] for found in older if found], default=0)
+        if newest > plan["version"]:
+            return None, f"it's version {plan['version']}, put back after version {newest}"
+        if self.args.url not in organizers:  # like the runs repo, the organizer's key is held to what it was first
+            say(f"{series}'s plan is signed by {plan['organizer']}; waldo-join holds it to that key in {self.answers.path}", "setup")
+            organizers[self.args.url] = plan["organizer"]
+            self.answers.save()
+        return plan, None
+
+    # In a planned series, join a segment only if it re-derives or its organizer signed it (ADR 0004): None, or why not.
+    def rederive(self, page, clone, run):
+        text, written_sidecar = self.show(clone, f"{run}/run.yaml") or "", self.show(clone, f"{run}/waldo-join.yaml")
+        series, seen = str(page.get("series")), hashlib.sha256(json.dumps([run, text, written_sidecar]).encode()).hexdigest()
+        if seen in self.answers.saved.setdefault("rederived", []):  # kept through a self-update, whose rule may differ
+            return None
+        header = re.match(r"# \S+: rolled by the relay from (runs/[a-z0-9][a-z0-9._-]*)/rounds/round-([0-9]{4,})/merges/\S+\.yaml\n", text)
+        added = header and subprocess.run(["git", "-C", str(clone), "log", "-1", "--format=%H", "--diff-filter=A", "origin/HEAD", "--",
+                                           f"{run}/run.yaml"], capture_output=True, text=True).stdout.strip()
+        at = f"{added}^" if header else "origin/HEAD"
+        plan, why = self.planned(clone, series, at)
+        if not plan and (why or header or self.args.url in self.answers.saved["organizers"]):
+            return f"{run} is in {series}, whose plan doesn't check at {at}: {why or 'there is none'}; waldo-join won't join it"
+        if plan and not header:
+            signed = all(ssh_verify("organizer", plan["organizer"], content.encode(), self.show(clone, f"{path}.sig") or "", SERIES_NAMESPACE)
+                         for path, content in ((f"{run}/run.yaml", text), (f"{run}/waldo-join.yaml", written_sidecar)) if content is not None)
+            if not signed:
+                return f"{run} isn't one the relay rolled, and {series}'s organizer didn't sign it; waldo-join won't join it"
+        elif plan:
+            last, round_number = header[1], int(header[2])
+            requests = {}
+            for path in self.listing(clone, f"series/{series}/requests", at):
+                match = re.fullmatch(rf"series/{re.escape(series)}/requests/([a-z0-9][a-z0-9._-]*)\.yaml", path)
+                found = match and join_request(self.show(clone, path, at), self.show(clone, path + ".sig", at), series, match[1])[0]
+                if found:
+                    requests[match[1]] = found
+            last_text = self.show(clone, f"{last}/run.yaml", at) or ""
+            waldo = sidecar(written_sidecar)["waldo"] if plan.get("waldo", "main") == "main" else plan["waldo"]  # main's: checked when built
+            derived = rolled(last, last_text, self.show(clone, f"{last}/waldo-join.yaml", at),
+                             self.records(clone, last, join_block(last_text), at)[0], plan, requests, round_number, waldo)
+            if not derived or derived[:3] != (run, text, written_sidecar):
+                return f"{run} doesn't re-derive from {series}'s plan, its requests and {last}'s merges, so waldo-join won't join it; tell the organizer"
+            was = sidecar(self.show(clone, f"{last}/waldo-join.yaml", at))["waldo"]
+            try:
+                back = plan.get("waldo", "main") == "main" and was and not self.pinned and not self.builds.descends(str(was), str(waldo))
+            except Unreachable as error:
+                return f"{error}, to check the waldo {run} names; trying again"
+            if back:
+                return f"{run} takes waldo back from {str(was)[:7]} to {str(waldo)[:7]}, so waldo-join won't join it; tell the organizer"
+        self.answers.saved["rederived"] = self.answers.saved["rederived"][-19:] + [seen]
+        self.answers.save()
+        return None
 
     def sidecar(self, clone, run):
         try:
@@ -1035,9 +1385,9 @@ class Joiner:
             return "next"
         return None
 
-    def note(self, text, kind="wait"):
+    def note(self, text, kind="wait", whole=False):
         if text != self.noted:
-            say(text, kind)
+            say(text, kind, whole=whole)
             self.noted = text
 
     def main(self):
@@ -1103,6 +1453,22 @@ class Joiner:
             return False
         except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
             return self.retry(error)
+        if isinstance(page.get("protocol"), int) and page["protocol"] > PROTOCOL:
+            if time.monotonic() - self.checked_update >= 300:
+                self.checked_update = time.monotonic()
+                self.update()
+            self.note(f"{page.get('series')} follows rules newer than this waldo-join's ({self.started[:7]}), which couldn't update itself; "
+                      f"it won't join until it does (its log says why)", "error")
+            self.display("waiting to update waldo-join", "!")
+            self.rest(self.wait)
+            return False
+        for run in (page["run"], (page.get("next") or {}).get("run")):
+            why = run and self.listed(clone, run, public) and self.rederive(page, clone, run)
+            if why:
+                self.note(why, "error")
+                self.display(f"not joining {Path(run).name}", "!")
+                self.rest(self.wait)
+                return False
         if self.unsent and self.unsent != where and not self.sync(page, clone, self.unsent, self.plan(clone, self.unsent), quiet=True):
             self.unsent = None
         for run in {page["run"]} | ({where} if where not in (None, "next") else set()):
@@ -1116,9 +1482,14 @@ class Joiner:
             self.note(f"waiting for the organizer to announce the segment after {page['run']} that lists {self.identity}")
             self.display(f"{Path(page['run']).name} complete; waiting for the next segment", "→")
         elif where is None:
-            self.note(f"{self.identity} isn't in {page['run']}" + (f" or {page['next']['run']}" if page.get("next") else "")
-                      + "; send the organizer the lines above, and leave this running", "enroll")
-            self.display("waiting for a segment that lists you", "?")
+            asked = self.ask_to_join(page, public)
+            if asked is True:
+                self.note(f"waiting for {page.get('series')}'s next segment, which lists {self.identity}")
+            elif asked is not None:  # one note, so it shows once: why, the key line, and what to do with it
+                self.note((f"{asked}\n" if asked else "") + self.key_line + f"\n{self.identity} isn't in {page['run']}"
+                          + (f" or {page['next']['run']}" if page.get("next") else "") + "; send the organizer the lines above, and leave this running",
+                          "enroll", whole=True)
+            self.display("waiting for a segment that lists you", "→" if asked is True else "?")
         elif where == "next":
             if self.prepared != page["next"]["run"]:
                 self.prepare(page, clone)
@@ -1131,7 +1502,14 @@ class Joiner:
                     self.rest(self.wait)
                     return False
                 self.provide(clone, where)
-                self.where = self.progress(where, plan, self.records(clone, where, plan)[0])
+                records = self.records(clone, where, plan)[0]
+                ends = page.get("ends_after") if where == page["run"] else None
+                if isinstance(ends, int) and decided(records, plan, ends):
+                    self.note(f"{Path(where).name} ends after round {ends}, for a newcomer; waiting for the segment after it")
+                    self.display(f"{Path(where).name} ended early; waiting for the next segment", "→")
+                    self.rest(self.wait)
+                    return False
+                self.where = self.progress(where, plan, records)
                 self.display(f"joining {Path(where).name}", "▶")
                 self.sync(page, clone, where, plan)
                 result = self.run_pass(page, clone, where)

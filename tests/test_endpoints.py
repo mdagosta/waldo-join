@@ -38,7 +38,7 @@ class EndpointTest(World):
         self.assertEqual(self.page("python"), 404)
         self.relay.announce("python", f"runs/{RUN}")
         expected = {"series": "python", "repo": self.runs, "relay": self.url.rstrip("/"), "packages": f"{self.url}packages",
-                    "run": f"runs/{RUN}", "state": "open", "next": None}
+                    "run": f"runs/{RUN}", "state": "open", "next": None, "ends_after": None, "requests": f"{self.url}requests", "protocol": 1}
         self.assertEqual(self.page("python"), expected)
         path, text = claim("alice")
         self.submit(path, text, sign(text, self.keys["alice"]))
