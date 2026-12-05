@@ -264,6 +264,20 @@ class WaldoJoinTest(World):
         alice.milestone("training/sft           running     step 12/40, loss 0.1, 300 tokens/s, ETA 5m")
         self.assertEqual(alice.doing, "closing the round", "a step line moves only a unit's training")
 
+    def test_a_retry_says_it_resubmits_and_the_status_line_follows_the_round_and_saves(self):
+        alice = self.joiner("alice", None)
+        alice.where, alice.passing = "live-6 round 0: 6/6 trained", 1.0
+        header = "== Round 1 (posttrain), unit py-c: alice trains waldo-r0001-py-c-alice =="
+        self.assertEqual(alice.milestone(header), ("round", "round 1: claimed py-c for waldo-r0001-py-c-alice"))
+        self.assertEqual(alice.where, "live-6 round 1", "a round's count from before the pass is gone")
+        self.assertIsNone(alice.milestone("training/sft           running     checkpoint step 120 persisted"))
+        alice.reported = None
+        alice.display()
+        with open(waldo_join.screen.log.path) as file:
+            self.assertIn("status: live-6 round 1 | training py-c | saved ", file.read())
+        self.assertEqual(alice.milestone("waldo-r0001-py-c-alice already trained"), ("round", "py-c is already trained; submitting it again"))
+        self.assertEqual(alice.doing, "submitting py-c")
+
     def test_a_series_not_announced_yet_is_checked_less_often(self):
         alice = self.joiner("alice", None)
         alice.args.url, alice.wait, slept = f"{self.url}runs/nothing-yet", 60, []

@@ -68,6 +68,12 @@ The numbers (the default ceiling, the margins, HOT and the climb steps) come
 from the live runs' logs: each minute pairs a throttle with the heat and fan it
 made. The default ceiling sits a few degrees under the warmest reading with the
 fan at rest. A MacBook Air's throttling point sets HOT, if one is at hand.
+Until then it starts from waldito's, as waldo-join runs now: HOT, WARM and COOL
+at 55, 50 and 38°C, and steps a tenth of the budget: half a step up under COOL,
+a quarter from COOL to WARM (waldito took a whole one under COOL less 7°C).
+waldito also read the GPU alone, where this keeps the CPU beside it, and
+cooled down between rounds (at least `COOLDOWN` minutes, then until the fan
+stopped), which waits on the same logs.
 
 ## Consequences
 

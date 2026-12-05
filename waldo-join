@@ -516,6 +516,7 @@ class Joiner:
         self.training = threading.Event()
         self.reading, self.doing, self.where, self.missing, self.updated = None, "starting", "", 0.0, time.monotonic()
         self.symbol, self.passing, self.next_check, self.reported, self.shown = "▶", None, 0.0, None, None
+        self.unit, self.saved = "", None
         self.prepared, self.noted, self.failures, self.errors, self.completed, self.unsent = None, None, 0, 0, None, None
         self.started = subprocess.run(["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
 
@@ -820,10 +821,20 @@ class Joiner:
 
     # join's line as a milestone on screen, (kind, text), or None for the log only.
     def milestone(self, line):
+        if match := re.match(r"== Round (\d+) ", line):  # join moved on past the round counted before the pass
+            self.where = re.sub(r" round (\d+)(:.*)?$", lambda at: at[0] if at[1] == match[1] else f" round {match[1]}", self.where)
         if match := re.match(r"== Round (\d+) \([^)]*\), unit (\S+): \S+ trains (\S+) ==", line):
-            self.unit = match[2]
+            self.unit, self.saved = match[2], None
             self.display(f"training {match[2]}", "▶")
-            return "round", f"round {match[1]}: claimed {match[2]}, training {match[3]}"
+            return "round", f"round {match[1]}: claimed {match[2]} for {match[3]}"
+        if match := re.match(r"\S+ (already trained|did not finish training)", line):
+            if match[1] == "already trained":
+                self.display(f"submitting {self.unit}")
+                return "round", f"{self.unit} is already trained; submitting it again"
+            return "round", f"{self.unit} didn't finish training; resuming it from its last save"
+        if re.search(r"checkpoint step \d+ persisted", line):
+            self.saved = time.strftime("%H:%M")
+            return None
         # How far the unit's training is, from waldo's step lines; the ETA is left out, it swings with the throttle.
         if (match := re.match(r"training/\S+\s+running\s+step (\d+)/(\d+)", line)) and self.doing.startswith("training ") and int(match[2]):
             self.display(f"training {self.unit} {100 * int(match[1]) // int(match[2])}%")
@@ -900,14 +911,15 @@ class Joiner:
     # The status line, at most every REPORT seconds and only when it says something new; the first at once.
     def display(self, doing=None, symbol=None):
         self.doing, self.symbol, now = doing or self.doing, symbol or self.symbol, time.monotonic()
-        shown = (self.symbol, self.doing, self.where if self.passing else "", f"{self.level:.2f}")
+        saved = f"saved {self.saved}" if self.saved and self.doing.startswith("training ") else ""
+        shown = (self.symbol, self.doing, self.where if self.passing else "", f"{self.level:.2f}", saved)
         if self.reported is not None and (now - self.reported < REPORT or shown == self.shown):
             return
         self.reported, self.shown = now, shown
-        screen.status(self.symbol, [(0, self.where if self.passing else ""), (1, self.doing), (3, f"throttle {self.level:.2f}"),
-                                    (2, heat_text(self.reading) if self.reading else ""),
-                                    (5, f"pass {(now - self.passing) / 60:.0f}m" if self.passing else ""),
-                                    (4, f"next check in {self.next_check - now:.0f}s" if self.next_check > now else "")])
+        screen.status(self.symbol, [(0, self.where if self.passing else ""), (1, self.doing), (2, saved), (4, f"throttle {self.level:.2f}"),
+                                    (3, heat_text(self.reading) if self.reading else ""),
+                                    (6, f"pass {(now - self.passing) / 60:.0f}m" if self.passing else ""),
+                                    (5, f"next check in {self.next_check - now:.0f}s" if self.next_check > now else "")])
 
     def rest(self, seconds):
         self.next_check = time.monotonic() + seconds

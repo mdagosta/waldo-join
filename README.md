@@ -18,9 +18,12 @@ On an Apple Silicon Mac:
 
 ```
 brew install go uv macmon
-git clone https://github.com/mdagosta/waldo-join.git && cd waldo-join
-./waldo-join https://mdagosta.com/waldo/runs/<series>
+git clone https://github.com/mdagosta/waldo-join.git ~/.waldo/join/waldo-join
+~/.waldo/join/waldo-join/waldo-join https://mdagosta.com/waldo/runs/<series>
 ```
+
+Leave that clone as it is: it updates itself, and only a clean `main` can. To run it by name, link
+it onto your PATH, for example `ln -s ~/.waldo/join/waldo-join/waldo-join ~/bin/`.
 
 It needs Python 3.9 or later; macOS's own `/usr/bin/python3` will do. The first time it asks for
 your name in runs, an email for sign-offs and a GPU throttle, and prints a key line to send the
@@ -50,7 +53,9 @@ last segment's `mode: raw` (answer the prompts as raw continuations, not chat) a
 provider details file in the runs repo, by its path there). The organizer reviews them, adds
 newcomers' keys, commits, pushes and announces. Size a segment's units so each round is real
 compute, hours rather than minutes: the relay syncs every minute either way, and a long inner loop
-between merges is what moves a model, with the gates keeping it on course.
+between merges is what moves a model, with the gates keeping it on course. Set each stage's
+`checkpoint_every` to about 15 minutes of steps, so a stop loses little; waldo-join shows the
+last save's time.
 
 `waldo-join` reaches the relay through `git-remote-relay`, beside it
 ([ADR 0002](docs/adr/0002-reach-the-relay-through-a-git-remote-helper.md)). The relay keeps its
