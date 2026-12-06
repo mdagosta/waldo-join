@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import unittest.mock
+import urllib.error
 
 import yaml
 from test_relay import ROOT, RUN, World, git, relay, setUpModule, sign  # noqa: F401 (setUpModule runs here too)
@@ -287,6 +288,82 @@ class WaldoJoinTest(World):
             self.assertEqual(alice.run_pass({"repo": self.runs, "relay": "http://127.0.0.1:1"}, clone, f"runs/{RUN}"), "round 0's u0 submission")
         self.assertEqual(printed.call_count, 0, "no error on screen")
 
+    def test_a_network_outage_is_one_line_then_back_online(self):
+        self.add_run(SEGMENT, self.keys, "  closers: 1\n")
+        self.relay.announce("python", f"runs/{SEGMENT}")
+        alice = self.joiner("alice", None)
+        alice.sync = lambda page, clone, run, plan, quiet=False: 0
+        down = ("print(\"Error: git pull -q --rebase: exit status 1: fatal: unable to access 'https://github.com/x/runs/': "
+                "Could not resolve host: github.com\"); raise SystemExit(1)")
+        printed = []
+        with unittest.mock.patch("builtins.print", lambda *args, **options: printed.append(" ".join(map(str, args)))), \
+                unittest.mock.patch.object(waldo_join.time, "sleep"):
+            public = public_key(self.keys["alice"])
+            alice.waldo = [sys.executable, "-c", down]
+            for _ in range(8):
+                self.assertFalse(alice.turn(public))
+            alice.waldo = [sys.executable, "-c", "print('round 0: nothing for alice until others finish')"]
+            alice.turn(public)
+            page, alice.page = alice.page, unittest.mock.Mock(side_effect=urllib.error.URLError(ConnectionRefusedError(61, "Connection refused")))
+            alice.turn(public)
+            alice.turn(public)
+            alice.page = page
+            alice.turn(public)
+        said = [line for line in printed if "status" not in line and "lost" in line or "online" in line or "Error" in line or "failed" in line]
+        self.assertEqual(len(said), 4, printed)
+        self.assertIn("lost the network to GitHub or the relay; trying again in 0s", said[0])
+        self.assertRegex(said[1], r"back online after \d+s$")
+        self.assertRegex(said[2] + said[3], r"lost the network to GitHub or the relay.*back online after", "the relay down: the same two")
+        log = waldo_join.screen.log.path.read_text()
+        self.assertEqual(log.count("Could not resolve host"), 8, "join's line, once a pass")
+
+    def test_a_sleep_is_noticed_and_battery_power_warned_of(self):
+        alice = self.joiner("alice", None)
+        printed, wall, clock = [], [1_000_000.0], [50.0]
+        with unittest.mock.patch("builtins.print", lambda *args, **options: printed.append(" ".join(map(str, args)))), \
+                unittest.mock.patch.object(waldo_join.time, "time", lambda: wall[0]), \
+                unittest.mock.patch.object(waldo_join.time, "monotonic", lambda: clock[0]):
+            alice.awake()
+            wall[0], clock[0] = wall[0] + 60, clock[0] + 60
+            alice.awake()
+            self.assertEqual(printed, [], "a minute awake")
+            wall[0], clock[0] = wall[0] + 3 * 3600 + 40 * 60 + 30, clock[0] + 30
+            alice.awake()
+            alice.awake()
+            for source in ("Now drawing from 'AC Power'\n", "Now drawing from 'Battery Power'\n", "Now drawing from 'Battery Power'\n"):
+                with unittest.mock.patch.object(waldo_join.platform, "system", lambda: "Darwin"), \
+                        unittest.mock.patch.object(waldo_join.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, source, "")):
+                    alice.power()
+        self.assertEqual(len(printed), 2, printed)
+        start, end = (time.strftime("%H:%M", time.localtime(stamp)) for stamp in (1_000_060.0 + 30, 1_000_060.0 + 3 * 3600 + 40 * 60 + 30))
+        self.assertIn(f"slept {start}-{end} (3h40m); carrying on", printed[0])
+        self.assertIn("on battery power", printed[1])
+
+    def test_waiting_for_others_names_the_oldest_unit_still_out(self):
+        claim = lambda slot, identity, at, attempt=1: {"kind": "waldo-join-claim", "round": 1, "slot": slot, "attempt": attempt,
+                                                       "identity": identity, "created_at": f"2026-12-06T{at}:00+00:00"}
+        now = time.mktime(time.strptime("2026-12-06T12:53", "%Y-%m-%dT%H:%M")) - time.timezone
+        records = [claim("py-a-1", "carol", "09:00"), {"kind": "waldo-join-submission", "round": 1, "unit": "py-a", "identity": "carol"},
+                   claim("py-b-1", "bob", "09:05"), claim("py-b-1", "alice", "09:12", attempt=2), claim("py-c-1", "dave", "12:40"),
+                   claim("py-a-1", "alice", "08:00") | {"round": 0}, claim("py-c-2", "erin", "08:30")]
+        self.assertEqual(waldo_join.waiting_on(records, 1, "erin", now), "waiting for alice's py-b, claimed 3h41m ago")
+        self.assertIsNone(waldo_join.waiting_on(records[:2], 1, "erin", now))
+
+    def test_a_line_colors_its_action_and_grays_the_rest_but_a_warning_or_error_is_colored_whole(self):
+        screen, printed = waldo_join.Screen(), []
+        screen.tty = screen.color = True
+        paint = lambda text, rgb: f"\033[38;2;{rgb[0]};{rgb[1]};{rgb[2]}m{text}\033[0m"
+        with unittest.mock.patch("builtins.print", lambda *args, **options: printed.append(" ".join(map(str, args)))):
+            screen.say("round 0: claimed py-b", "round")
+            screen.say("lost the network to GitHub or the relay", "warning")
+            screen.say("join: boom", "error")
+            screen.status("▶", "training", [(1, "py-b 4%"), (0, "live-28 round 0"), (4, "throttle 0.11")])
+        self.assertTrue(printed[0].endswith(paint("round   ", waldo_join.BLUE) + " " + paint("round 0: claimed py-b", waldo_join.GRAY)), printed[0])
+        self.assertTrue(printed[1].endswith(paint("warning ", waldo_join.YELLOW) + " " + paint("lost the network to GitHub or the relay", waldo_join.YELLOW)))
+        self.assertTrue(printed[2].endswith(paint("join: boom", waldo_join.RED)))
+        self.assertTrue(printed[3].endswith(paint("training", waldo_join.LAVENDER) + " " + paint("py-b 4%  live-28 round 0  throttle 0.11", waldo_join.GRAY)),
+                        printed[3])
+
     def joiner(self, identity, store):
         patch = unittest.mock.patch.dict(os.environ, HOME=os.path.join(self.tmp, "machines", identity, "home"))
         patch.start()
@@ -404,7 +481,7 @@ class WaldoJoinTest(World):
         with open(waldo_join.screen.log.path) as file:
             self.assertIn("status: live-6 round 1 | training py-c | saved ", file.read())
         self.assertEqual(alice.milestone("waldo-r0001-py-c-alice already trained"), ("round", "py-c is already trained; submitting it again"))
-        self.assertEqual(alice.doing, "submitting py-c")
+        self.assertEqual(alice.doing, "sending py-c")
 
     def test_a_series_not_announced_yet_is_checked_less_often(self):
         alice = self.joiner("alice", None)
@@ -603,7 +680,23 @@ class WaldoJoinTest(World):
         with unittest.mock.patch.dict(os.environ, GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="user.name", GIT_CONFIG_VALUE_0="Alice"):
             env = alice.environment({"relay": "http://relay"}, clone)
         self.assertEqual((env["GIT_CONFIG_COUNT"], env["GIT_CONFIG_KEY_0"], env["GIT_CONFIG_KEY_1"]),
-                         ("2", "user.name", "url.relay::http://relay/.pushInsteadOf"))
+                         ("4", "user.name", "url.relay::http://relay/.pushInsteadOf"))
+
+    def test_join_replays_a_record_onto_a_moved_branch_with_no_git_identity_of_the_users(self):
+        alice = self.joiner("alice", None)
+        clone = alice.clone({"repo": self.runs})
+        self.add_file("other.yaml", "{}\n")
+        with open(os.path.join(clone, "mine.yaml"), "w") as file:
+            file.write("{}\n")
+        git(clone, "add", "mine.yaml")
+        git(clone, "-c", "user.name=alice", "-c", "user.email=alice@waldo.invalid", "commit", "-q", "-m", "a record")
+        bare = os.path.join(self.tmp, "bare-gitconfig")
+        with open(bare, "w") as file:
+            file.write("[user]\n\tuseConfigOnly = true\n")
+        with unittest.mock.patch.dict(os.environ, GIT_CONFIG_GLOBAL=bare):
+            env = alice.environment({"relay": "http://relay"}, clone)
+        pulled = subprocess.run(["git", "-C", clone, "pull", "-q", "--rebase"], env=env, capture_output=True, text=True)
+        self.assertEqual(pulled.returncode, 0, pulled.stderr)
 
     def signed(self, path, record, identity):
         os.makedirs(os.path.join(self.tmp, "seed", os.path.dirname(path)), exist_ok=True)

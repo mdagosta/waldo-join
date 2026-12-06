@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+import datetime
 import hashlib
 import json
 import os
@@ -38,10 +39,13 @@ HOT, WARM, COOL = 55.0, 50.0, 38.0  # waldito's, as its launch.env set them on t
 COLD = 20.0
 LOG_BYTES, LOG_FILES = 10 << 20, 5
 REPORT = 300  # seconds between status lines on screen, waldito's pace
+NETWORK = re.compile(r"(?i)could not resolve host|failed to connect|connection (refused|reset)|network is unreachable|broken pipe|timed out"
+                     r"|nodename nor servname|name or service not known|failure in name resolution|can't reach the (relay|runs repo)")
 BLUE, LAVENDER, GREEN, YELLOW, RED, CYAN = (0x5B, 0x8D, 0xEF), (0xAF, 0x87, 0xFF), (0x98, 0xC3, 0x79), (0xE5, 0xC0, 0x7B), (0xE0, 0x6C, 0x75), (0x56, 0xB6, 0xC2)
+GRAY = (0x9C, 0xA3, 0xAF)
 KINDS = {"round": ("▶", BLUE), "merged": ("✓", GREEN), "done": ("✓", GREEN), "enroll": ("?", YELLOW), "wait": ("→", YELLOW),
-         "queued": ("→", YELLOW), "error": ("!", RED), "setup": (" ", CYAN), "ready": (" ", CYAN), "store": (" ", CYAN),
-         "prompt": (" ", CYAN), "update": (" ", CYAN)}
+         "queued": ("→", YELLOW), "warning": ("!", YELLOW), "online": ("✓", GREEN), "error": ("!", RED), "setup": (" ", CYAN),
+         "ready": (" ", CYAN), "store": (" ", CYAN), "prompt": (" ", CYAN), "update": (" ", CYAN)}
 WALDO_REPO = os.environ.get("WALDO_JOIN_WALDO_REPO", "https://github.com/openwaldo/waldo.git")
 UPDATE_REPO = os.environ.get("WALDO_JOIN_UPDATE_REPO", "https://github.com/mdagosta/waldo-join.git")
 UPDATE_EVERY = float(os.environ.get("WALDO_JOIN_UPDATE_EVERY", "3600"))
@@ -86,29 +90,36 @@ class Screen:
         return text if not self.tty or len(text) <= room else text[:max(0, room - 1)] + "…"
 
     # A milestone in columns: state, time, kind, detail; `whole` lines, such as a key to copy, are never cut.
-    def say(self, text, kind="", source=NAMESPACE, whole=False):
+    def say(self, text, kind="", source=NAMESPACE, whole=False, log=True):
         symbol, rgb = KINDS.get(kind, (" ", None))
+        tone = rgb if kind in ("warning", "error") else GRAY
         with self.lock:
             room = shutil.get_terminal_size().columns - 17
             for index, line in enumerate(printable(line) for line in text.split("\n")):
                 head = f"{self.paint(symbol, rgb)} {self.dim(time.strftime('%H:%M'))} {self.paint(f'{kind:<8}', rgb)} " \
                     if index == 0 else " " * 17
-                print(head + (line if whole else self.fit(line, room)), flush=True)
-        self.note(text, source)
+                print(head + self.paint(line if whole else self.fit(line, room), tone), flush=True)
+        if log:
+            self.note(text, source)
 
     def note(self, text, source=NAMESPACE):
         if self.log:
             self.log.write(source, text)
 
     # A status line: its fields in order, with a priority each; a narrow screen drops the least useful first.
-    def status(self, symbol, fields):
+    def status(self, symbol, action, fields, note=None):
         with self.lock:
-            room, shown = shutil.get_terminal_size().columns - 9, [field for field in fields if field[1]]
+            room, shown = shutil.get_terminal_size().columns - 18, [field for field in fields if field[1]]
             while self.tty and len(shown) > 1 and len("  ".join(text for _, text in shown)) > room:
                 shown.remove(max(shown, key=lambda field: field[0]))
             line = self.fit("  ".join(printable(text) for _, text in shown), room)
-            print(f"{self.paint(symbol, BLUE)} {self.dim(time.strftime('%H:%M'))} {self.paint(line, LAVENDER)}", flush=True)
-        self.note("status: " + " | ".join(text for _, text in fields if text))
+            print(f"{self.paint(symbol, BLUE)} {self.dim(time.strftime('%H:%M'))} {self.paint(f'{action:<8}', LAVENDER)} {self.paint(line, GRAY)}", flush=True)
+        self.note("status: " + (note or " | ".join(text for _, text in fields if text)))
+
+
+def span(seconds):
+    seconds = int(seconds)
+    return f"{seconds // 3600}h{seconds % 3600 // 60:02d}m" if seconds >= 3600 else f"{seconds // 60}m" if seconds >= 60 else f"{seconds}s"
 
 
 def printable(text):
@@ -327,6 +338,31 @@ def decided(records, plan, round_number):
         agreeing.setdefault(decision(vote), []).append(vote)
         if len(agreeing[decision(vote)]) == quorum:
             return agreeing[decision(vote)][0]
+    return None
+
+
+def waiting_on(records, round_number, me, now):
+    latest, done = {}, set()
+    for record in (record for record in records if record.get("round") == round_number):
+        if record.get("kind") == "waldo-join-claim" and isinstance(record.get("slot"), str) and isinstance(record.get("attempt"), int):
+            if record["attempt"] > latest.get(record["slot"], {}).get("attempt", 0):
+                latest[record["slot"]] = record
+        elif record.get("kind") == "waldo-join-submission":
+            done.add((record.get("unit"), record.get("identity")))
+        elif record.get("kind") == "waldo-join-merge":
+            done.add(("merge", record.get("identity")))
+    out = []
+    for slot, claim in latest.items():
+        unit = "merge" if slot.startswith("close-") else slot.rsplit("-", 1)[0]
+        try:
+            at = datetime.datetime.fromisoformat(str(claim.get("created_at"))).timestamp()
+        except ValueError:
+            continue
+        if claim["identity"] != me and (unit, claim["identity"]) not in done:
+            out.append((at, claim["identity"], unit))
+    if out:
+        at, identity, unit = min(out)
+        return f"waiting for {identity}'s {unit}, claimed {span(now - at)} ago"
     return None
 
 
@@ -770,6 +806,7 @@ class Joiner:
         self.symbol, self.passing, self.next_check, self.reported, self.shown = "▶", None, 0.0, None, None
         self.unit, self.saved, self.key_line, self.checked_update, self.refused = "", None, "", 0.0, None
         self.prepared, self.noted, self.failures, self.errors, self.completed, self.unsent = None, None, 0, 0, None, None
+        self.offline, self.battery, self.clock, self.clock_lock = None, False, (time.time(), time.monotonic()), threading.Lock()
         self.started = subprocess.run(["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
 
     def check(self):
@@ -891,7 +928,7 @@ class Joiner:
         origin = subprocess.run(["git", "-C", str(directory), "remote", "get-url", "origin"], capture_output=True, text=True).stdout.strip()
         if origin != page["repo"]:
             sys.exit(f"waldo-join: {directory} is a clone of {origin}, not {page['repo']}, and waldo would use it; move it aside")
-        subprocess.run(["git", "-C", str(directory), "fetch", "-q"], check=True)
+        subprocess.run(["git", "-C", str(directory), "fetch", "-q"], check=True, capture_output=True, text=True)
         if subprocess.run(["git", "-C", str(directory), "rev-parse", "-q", "--verify", "origin/HEAD"], capture_output=True).returncode:
             subprocess.run(["git", "-C", str(directory), "remote", "set-head", "origin", "--auto"], capture_output=True)  # cloned empty
         return directory
@@ -970,10 +1007,15 @@ class Joiner:
                 try:
                     urllib.request.urlopen(request, timeout=600).close()
                 except urllib.error.HTTPError as error:
-                    say(f"upload of {file.parent.name}/{file.name} refused: {error.code} {error.read().decode(errors='replace').strip()}", "error")
+                    text = f"upload of {file.parent.name}/{file.name} refused: {error.code} {error.read().decode(errors='replace').strip()}"
+                    if error.code != 503:
+                        say(text, "error")
+                        continue
+                    screen.note(text)
+                    unsent += 1
                     continue
                 except OSError as error:
-                    say(f"upload of {file.parent.name}/{file.name} failed: {error}; trying again after the next pass", "error")
+                    screen.note(f"upload of {file.parent.name}/{file.name} failed: {error}; trying again after the next pass")
                     unsent += 1
                     continue
             uploaded.add(digest)
@@ -997,7 +1039,7 @@ class Joiner:
                 elif not path.exists():
                     fetched += self.download(f"{page['packages']}/{digest}", path, digest, url)
         if (sent or fetched) and not quiet:
-            say(f"store: {sent} file(s) up, {fetched} down", "store")
+            say(f"{sent} file(s) up, {fetched} down", "store")
         return unsent
 
     def download(self, url, path, digest, package):
@@ -1137,13 +1179,16 @@ class Joiner:
                    WALDO_CONFIG=str(self.config))  # join hands its workers this as their live config
         remote = subprocess.run(["git", "-C", str(clone), "remote", "get-url", "origin"], capture_output=True, text=True).stdout.strip()
         count = int(env.get("GIT_CONFIG_COUNT") or 0)
-        env.update({"GIT_CONFIG_COUNT": str(count + 1), f"GIT_CONFIG_KEY_{count}": f"url.relay::{page['relay']}/.pushInsteadOf",
-                    f"GIT_CONFIG_VALUE_{count}": remote})
+        # The identity too: join's pull --rebase replays records and fails on a machine with no git identity (waldo 4504189).
+        for key, value in ((f"url.relay::{page['relay']}/.pushInsteadOf", remote), ("user.name", self.identity), ("user.email", self.email)):
+            env.update({f"GIT_CONFIG_KEY_{count}": key, f"GIT_CONFIG_VALUE_{count}": value})
+            count += 1
+        env["GIT_CONFIG_COUNT"] = str(count)
         return env
 
     def run_pass(self, page, clone, run):
         command = [*self.waldo, "model", "join", page["repo"], run, "--identity", self.identity, "--email", self.email, "--once"]
-        result, queued = "worked", None
+        result, queued, offline = "worked", None, False
         self.training.set()
         self.passing = time.monotonic()
         try:
@@ -1155,7 +1200,8 @@ class Joiner:
                         screen.note(raw.rstrip(), "join")
                     shown = self.milestone(line)
                     if shown:
-                        say(shown[1], shown[0])
+                        say(shown[1], shown[0], log=shown[0] != "error")  # join's own line is in the log already
+                    offline = offline or bool(NETWORK.search(line))
                     if re.match(r"run .* (is complete|stopped)", line):
                         result = "done"
                     elif "until others finish" in line:
@@ -1167,7 +1213,7 @@ class Joiner:
             self.passing = None
         if child.returncode and queued:
             return f"round {queued[1]}'s " + (f"{queued[2]} submission" if queued[2] else "merge")
-        return "failed" if child.returncode else result
+        return ("offline" if offline else "failed") if child.returncode else result
 
     # join's line as a milestone on screen, (kind, text), or None for the log only.
     def milestone(self, line):
@@ -1179,7 +1225,7 @@ class Joiner:
             return "round", f"round {match[1]}: claimed {match[2]} for {match[3]}"
         if match := re.match(r"\S+ (already trained|did not finish training)", line):
             if match[1] == "already trained":
-                self.display(f"submitting {self.unit}")
+                self.display(f"sending {self.unit}")
                 return "round", f"{self.unit} is already trained; submitting it again"
             return "round", f"{self.unit} didn't finish training; resuming it from its last save"
         if re.search(r"checkpoint step \d+ persisted", line):
@@ -1198,7 +1244,7 @@ class Joiner:
             return "done", f"segment {match[1]} finished: {match[2]}"
         if re.match(r"run \S+ stopped: |gate after |round \d+: .* dissents |\S+: no majority of replicas", line):
             return "round", line
-        if re.match(r"(?i)error", line) and "the runs repo did not accept this" not in line:
+        if re.match(r"(?i)error", line) and "the runs repo did not accept this" not in line and not NETWORK.search(line):
             return "error", f"join: {line}"
         return None
 
@@ -1224,6 +1270,8 @@ class Joiner:
 
     def thermostat(self, stop):
         while not stop.wait(60):
+            self.awake()
+            self.power()
             try:
                 self.reading = heat()
                 self.display()
@@ -1266,14 +1314,36 @@ class Joiner:
         if self.reported is not None and (now - self.reported < REPORT or shown == self.shown):
             return
         self.reported, self.shown = now, shown
-        screen.status(self.symbol, [(0, self.where if self.passing else ""), (1, self.doing), (2, saved), (4, f"throttle {self.level:.2f}"),
-                                    (3, heat_text(self.reading) if self.reading else ""),
-                                    (6, f"pass {(now - self.passing) / 60:.0f}m" if self.passing else ""),
-                                    (5, f"next check in {self.next_check - now:.0f}s" if self.next_check > now else "")])
+        action, _, rest = self.doing.partition(" ")
+        fields = [(1, rest), (0, self.where if self.passing else ""), (2, saved), (4, f"throttle {self.level:.2f}"),
+                  (3, heat_text(self.reading) if self.reading else ""), (6, f"pass {(now - self.passing) / 60:.0f}m" if self.passing else ""),
+                  (5, f"next check in {self.next_check - now:.0f}s" if self.next_check > now else "")]
+        logged = [fields[1][1], self.doing, *(text for _, text in fields[2:])]
+        screen.status(self.symbol, action, fields, " | ".join(text for text in logged if text))
 
     def rest(self, seconds):
         self.next_check = time.monotonic() + seconds
         time.sleep(seconds)
+        self.awake()
+
+    # The monotonic clock stops while the machine sleeps and the wall clock doesn't, so the gap between them is the sleep.
+    def awake(self):
+        with self.clock_lock:
+            wall, clock = time.time(), time.monotonic()
+            slept = (wall - self.clock[0]) - (clock - self.clock[1])
+            self.clock = (wall, clock)
+        if slept > 120:
+            when = lambda stamp: time.strftime("%H:%M", time.localtime(stamp))
+            machine = "the Mac" if platform.system() == "Darwin" else "this machine"
+            say(f"{machine} slept {when(wall - slept)}-{when(wall)} ({span(slept)}); carrying on", "warning")
+
+    def power(self):
+        if platform.system() != "Darwin":
+            return
+        battery = "'Battery Power'" in subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True).stdout
+        if battery and not self.battery:
+            say("on battery power: caffeinate -s keeps the Mac awake only on AC, so it may sleep; plug it in to keep training", "warning")
+        self.battery = battery
 
     def progress(self, run, plan, records):
         number = max([record["round"] for record in records if isinstance(record.get("round"), int)], default=0)
@@ -1343,7 +1413,7 @@ class Joiner:
         following = page["next"]["run"]
         plan = self.plan(clone, following)
         say(f"getting ready for {following} while {page['run']} finishes", "ready")
-        self.display(f"getting ready for {Path(following).name}", "▶")
+        self.display(f"prepping {Path(following).name}", "▶")
         waldo, found = self.waldo, self.sidecar(clone, following)
         if self.pinned and found and found["waldo"]:
             say(f"it names waldo {str(found['waldo'])[:7]}; WALDO={self.pinned} runs instead", "ready")
@@ -1414,6 +1484,7 @@ class Joiner:
         else:
             threading.Thread(target=self.thermostat, args=(stop,), daemon=True).start()
         say(f"its log, for you or an agent to follow: {screen.log.path}", "setup")
+        self.power()
         try:
             while not self.guarded(public):
                 pass
@@ -1442,6 +1513,8 @@ class Joiner:
             self.missing = 0
             clone = self.clone(page)
             where = self.segment(page, clone, public)
+            if self.offline and self.offline[1] == "read":
+                self.online()
         except urllib.error.HTTPError as error:
             if error.code != 404:
                 return self.retry(error)
@@ -1466,7 +1539,7 @@ class Joiner:
             why = run and self.listed(clone, run, public) and self.rederive(page, clone, run)
             if why:
                 self.note(why, "error")
-                self.display(f"not joining {Path(run).name}", "!")
+                self.display(f"refusing {Path(run).name}", "!")
                 self.rest(self.wait)
                 return False
         if self.unsent and self.unsent != where and not self.sync(page, clone, self.unsent, self.plan(clone, self.unsent), quiet=True):
@@ -1480,7 +1553,7 @@ class Joiner:
                 say(f"{page['run']} is finished, and the series has no segment after it; done", "done")
                 return True
             self.note(f"waiting for the organizer to announce the segment after {page['run']} that lists {self.identity}")
-            self.display(f"{Path(page['run']).name} complete; waiting for the next segment", "→")
+            self.display(f"waiting for the segment after {Path(page['run']).name}", "→")
         elif where is None:
             asked = self.ask_to_join(page, public)
             if asked is True:
@@ -1506,17 +1579,24 @@ class Joiner:
                 ends = page.get("ends_after") if where == page["run"] else None
                 if isinstance(ends, int) and decided(records, plan, ends):
                     self.note(f"{Path(where).name} ends after round {ends}, for a newcomer; waiting for the segment after it")
-                    self.display(f"{Path(where).name} ended early; waiting for the next segment", "→")
+                    self.display(f"waiting for the segment after {Path(where).name}, which ended early", "→")
                     self.rest(self.wait)
                     return False
                 self.where = self.progress(where, plan, records)
                 self.display(f"joining {Path(where).name}", "▶")
                 self.sync(page, clone, where, plan)
                 result = self.run_pass(page, clone, where)
-                self.unsent = where if self.sync(page, clone, where, plan) else None
+                unsent = self.sync(page, clone, where, plan)
+                self.unsent = where if unsent else None
+                if unsent and result != "offline":
+                    self.note(f"{unsent} upload(s) waiting for the relay; trying again after the next pass", "queued")
             except (OSError, ValueError, subprocess.CalledProcessError) as error:
                 say(f"{self.identity}: {error}", "error")
                 result = "failed"
+            if result == "offline":
+                self.failures += 1
+                return self.lost(self.wait * 2 ** min(self.failures, 6), "pass")
+            self.online()
             queued = result.endswith(("merge", "submission"))
             if result == "failed" or queued:
                 self.failures += 1
@@ -1528,6 +1608,9 @@ class Joiner:
                 self.rest(pause)
                 return False
             self.failures = 0
+            if result == "idle":
+                number = max([record["round"] for record in records if isinstance(record.get("round"), int)], default=0)
+                self.display(waiting_on(records, number, self.identity, time.time()) or "waiting for others", "→")
             if result == "done":
                 self.completed = where
             if result == "worked":
@@ -1536,9 +1619,28 @@ class Joiner:
         return False
 
     def retry(self, error):
-        say(f"can't read the run: {error}; trying again in {self.wait:.0f}s", "error")
+        why = f"{error} {getattr(error, 'stderr', None) or ''}".strip()
+        if NETWORK.search(why):
+            screen.note(f"can't read the run: {why}")
+            return self.lost(self.wait, "read")
+        say(f"can't read the run: {why}; trying again in {self.wait:.0f}s", "error")
         self.rest(self.wait)
         return False
+
+    def lost(self, pause, stage):
+        if self.offline is None:
+            say(f"lost the network to GitHub or the relay; trying again in {pause:.0f}s", "warning")
+            self.offline = (time.time(), stage)
+        else:
+            screen.note(f"still offline; trying again in {pause:.0f}s")
+        self.display("waiting for the network", "!")
+        self.rest(pause)
+        return False
+
+    def online(self):
+        if self.offline:
+            say(f"back online after {span(time.time() - self.offline[0])}", "online")
+            self.offline = None
 
     # Fast-forwards this checkout from waldo-join main and execs it, if the new version passes its --check.
     def update(self):

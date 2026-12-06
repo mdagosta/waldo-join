@@ -94,8 +94,13 @@ class EndpointTest(World):
 
     def test_an_upload_the_relay_cant_check_now_is_told_to_try_again(self):
         self.relay.announce("python", f"runs/{RUN}")
-        with unittest.mock.patch.object(self.relay.clone, "fetch", side_effect=subprocess.CalledProcessError(128, "git fetch")):
-            self.assertEqual(self.upload(b"weights")[0], 503)
+        path, text = claim("alice")
+        failed = subprocess.CalledProcessError(128, ["git", "-C", "/srv/relay/clone", "fetch"])
+        with unittest.mock.patch.object(self.relay.clone, "fetch", side_effect=failed), unittest.mock.patch("sys.stderr") as log:
+            record = json.dumps({"path": path, "record": text, "signature": sign(text, self.keys["alice"]), "signoffs": []}).encode()
+            for status, body in (self.upload(b"weights"), request(f"{self.url}records", record, {"Content-Type": "application/json"})):
+                self.assertEqual((status, json.loads(body)), (503, {"error": "the relay can't reach the runs repo; try again later"}))
+        self.assertIn("/srv/relay/clone", "".join(str(call) for call in log.write.call_args_list), "the detail, in the relay's own log")
 
     def test_a_package_whose_bytes_dont_match_is_refused(self):
         self.relay.announce("python", f"runs/{RUN}")

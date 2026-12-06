@@ -663,6 +663,11 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def unavailable(self, error):
+        print(f"503 {self.command} {self.path}: {error}", file=sys.stderr)
+        cause = "can't reach the runs repo" if isinstance(error, subprocess.CalledProcessError) else "hit an error"
+        return self.reply(503, {"error": f"the relay {cause}; try again later"})
+
     def do_GET(self):
         if self.path == "/":
             return self.reply(200, {"relay": "waldo-join", "branch": self.relay.clone.branch})
@@ -703,7 +708,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(*self.relay.request(body["series"], body["record"], body["signature"]))
             self.reply(*self.relay.submit(body["path"], body["record"], body["signature"], body.get("signoffs")))
         except Exception as error:
-            self.reply(503, {"error": f"try again later: {error}"})
+            self.unavailable(error)
 
     def upload(self, sha256):
         self.close_connection = True  # a refusal leaves the body unread
@@ -719,7 +724,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             refusal = self.relay.authorize(sha256, length, self.headers.get("X-Waldo-Run", ""), self.headers.get("X-Waldo-Identity", ""), signature)
         except Exception as error:
-            return self.reply(503, {"error": f"try again later: {error}"})
+            return self.unavailable(error)
         if refusal:
             return self.reply(403, {"error": refusal})
         digest, left = hashlib.sha256(), length
