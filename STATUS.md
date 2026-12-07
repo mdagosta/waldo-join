@@ -22,3 +22,8 @@ Found:
 - Nothing prunes a joiner's packages: each identity's `models/` and `work/` and the store keep every
   round forever (the soak left 175 GB per identity and 51 GB in `/var/tmp/waldo-join`, deleted
   2026-12-07). Plan: plans/prune-as-it-goes.md.
+- A fresh home run with `--waldo` asks for provider details at startup (`main`, waldo-join): the
+  fallback to waldo's example needs a waldo source checkout, and the check runs before the segment's
+  `provider:` is read. carol was asked on code-1 (2026-12-07). Fix: the code plan names a provider
+  file in the runs repo (series/code/provider.json, plan version 2), and startup doesn't ask when the
+  segment names one.
