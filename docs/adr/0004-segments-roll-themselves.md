@@ -46,7 +46,7 @@ reader re-derives it before joining.
   A segment runs the rounds its run file schedules, by join's own rule (a gate's extra rounds
   included), and the next one inherits them; there's no `rounds:` in the plan. A run whose gate
   never passed doesn't roll: that's the organizer's call.
-- **A join request** is a signed record, `series/<series>/requests/<identity>.yaml` (kind
+- **A join request** is how a newcomer signs up: a signed record, `series/<series>/requests/<identity>.yaml` (kind
   `waldo-join-request`): the series, the identity, its public key, an email for its sign-off, and
   a time, signed with that key, which proves the requester holds it. waldo-join posts it to the
   relay (`POST /requests`) when no segment lists it, instead of printing a key line; a series

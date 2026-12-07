@@ -104,11 +104,11 @@ class WaldoJoinTest(World):
             self.assertNotIn("\x1b", output)
             with open(os.path.join(root, "home", ".waldo", "join", "logs", f"{identity}.log")) as file:
                 log = file.read()
-            if "> say hi\n" in output:  # the closer holds the merged model; the other notes it hasn't
+            if "> say hi\n" in output:  # the closer holds the merged model; the other waits to fetch it
                 self.assertIn("> say hi\n" + " " * 19 + "waldo-python-2-r0000-merge-", output)
                 self.assertIn("answers\\x1b[2J", output, "a model's escape sequences are shown, not run")
             else:
-                self.assertIn("a closer's waldo-join answers them", log)
+                self.assertIn("isn't on this machine yet; answering them once a pass fetches it", log)
             for line in (" waldo-join: for the organizer", " join: == Round 0", " relay: 201 runs/python-2/rounds/round-0000/"):
                 self.assertIn(line, log, "one log: waldo-join's lines, join's, and the relay's answers")
         rounds = f"main:runs/{SEGMENT}/rounds/round-0000"
@@ -141,11 +141,13 @@ class WaldoJoinTest(World):
         self.relay.announce("python", f"runs/{SEGMENT}")
         machines = {identity: self.machine(identity) for identity in ("alice", "bob", "carol")}
         following = waldo_join.next_name(SEGMENT)
-        self.until(lambda: "asked to join python; its next segment lists carol" in self.output(machines["carol"][0]), "carol to ask")
+        self.until(lambda: "signed up for python; its next segment lists carol" in self.output(machines["carol"][0]), "carol to sign up")
         self.until(lambda: all(f"{following} round 0 merged" in self.output(root) for root, _ in machines.values()), "the rolled segment's round")
         listed = waldo_join.identity_keys(waldo_join.join_block(self.relay.clone.git("show", f"origin/main:runs/{following}/run.yaml")))
         self.assertEqual(list(listed), ["alice", "bob", "carol"])
         self.assertIn("python's plan is signed by", self.output(machines["alice"][0]), "a reader re-derived it")
+        for identity, line in (("alice", f"carol joined {following}"), ("bob", f"carol joined {following}"), ("carol", f"you joined {following}")):
+            self.assertIn(line, self.output(machines[identity][0]))
         self.relay.finish("python")
         for identity, (root, process) in machines.items():
             self.assertEqual(process.wait(timeout=120), 0, self.output(root))
@@ -168,11 +170,13 @@ class WaldoJoinTest(World):
                                                                              "round": 0, "slot": "close-1", "attempt": 1, "identity": "alice"}, "alice")
         self.signed(f"runs/{SEGMENT}/rounds/round-0000/merges/alice.yaml", {"kind": "waldo-join-merge", "schema": 1, "run": SEGMENT,
                                                                            "round": 0, "identity": "alice", "model_sha256": "a" * 64}, "alice")
+        os.makedirs(os.path.join(self.tmp, "seed", "series", "python", "requests"))
+        self.add_file("series/python/requests/carol.yaml", "{}\n")
         with self.relay.lock:
             self.relay.db.execute("UPDATE segments SET ends_after = 0")
         with unittest.mock.patch("builtins.print"):
             self.assertFalse(alice.turn(public))
-            self.assertIn("ends after round 0, for a newcomer", alice.noted)
+            self.assertIn("ends after round 0, for carol", alice.noted)
             updates = []
             alice.update = lambda: updates.append(1)
             with unittest.mock.patch.object(waldo_join, "PROTOCOL", 0):
@@ -496,12 +500,14 @@ class WaldoJoinTest(World):
 
     def test_the_log_rotates(self):
         log = waldo_join.Log(waldo_join.Path(self.tmp, "logs", "alice.log"))
+        log.header = "waldo-join 4e29d04 (soak fixes)"
         with unittest.mock.patch.object(waldo_join, "LOG_BYTES", 100):
             for number in range(40):
                 log.write("join", f"line {number:02d} " + "x" * 40)
         names = sorted(path.name for path in log.path.parent.iterdir())
         self.assertEqual(names, ["alice.log", "alice.log.1", "alice.log.2", "alice.log.3", "alice.log.4"])
         self.assertIn(" join: line 39 ", log.path.read_text())
+        self.assertIn(" waldo-join: waldo-join 4e29d04 (soak fixes)\n", log.path.read_text().splitlines(keepends=True)[0], "each file says what wrote it")
 
     def test_a_segments_waldo_must_be_on_main(self):
         upstream = os.path.join(self.tmp, "waldo-src")
@@ -552,7 +558,8 @@ class WaldoJoinTest(World):
         git(work, "push", "-q", "origin", "main")
         fixed = git(work, "rev-parse", "HEAD").stdout.strip()
         self.until(lambda: self.output(root).count("waldo-join trains with others") == 2, "the restart")
-        self.assertIn(f"waldo-join updated {first[:7]} -> {fixed[:7]}; restarting", self.output(root))
+        self.assertIn(f"waldo-join updated {first[:7]} -> {fixed[:7]} (fixed); restarting", self.output(root))
+        self.assertIn(f"waldo-join {fixed[:7]} (fixed)\n", self.output(root), "the restarted process says what it runs")
         self.assertEqual(git(checkout, "rev-parse", "HEAD").stdout.strip(), fixed)
         config = os.path.join(root, "home", ".waldo", "join", "alice", "waldo-config.json")
         self.until(lambda: self.output(root).count("its log, for you") == 2, "the restarted process to set its throttle")
@@ -579,7 +586,7 @@ class WaldoJoinTest(World):
         git(work, "push", "-q", "origin", "main")
         second = git(work, "rev-parse", "HEAD").stdout.strip()
         for root, process in machines.values():
-            self.until(lambda: f"waldo-join updated {first[:7]} -> {second[:7]}; restarting" in self.output(root), "each to restart, not only the first")
+            self.until(lambda: f"waldo-join updated {first[:7]} -> {second[:7]} (second); restarting" in self.output(root), "each to restart, not only the first")
             self.until(lambda: self.output(root).count("its log, for you") == 2, "the restarted process to run")
             process.kill()
             process.wait()
@@ -786,10 +793,20 @@ class WaldoJoinTest(World):
         alice.run_waldo = unittest.mock.Mock(return_value=subprocess.CompletedProcess([], 0, json.dumps({"prompt": "hi", "result": {"text": "yo"}}) + "\n", ""))
         with unittest.mock.patch("builtins.print"):
             alice.chat(merge, ["hi"])
-            self.assertFalse(alice.run_waldo.called, "neither name is here: a closer's waldo-join answers them")
+            alice.answer()
+            self.assertFalse(alice.run_waldo.called, "neither name is here yet")
             (alice.home / "models" / f"{merge['model']}-{'d' * 12}").mkdir(parents=True)
-            alice.chat(merge, ["hi"])
+            alice.answer()
+            alice.answer()
+        self.assertEqual(alice.run_waldo.call_count, 1, "answered once the next pass fetched it, and only once")
         self.assertEqual(alice.run_waldo.call_args.args[3], f"{merge['model']}-{'d' * 12}", "fetched, a merge is kept under its name and hash")
+
+    def test_the_segment_just_left_is_looked_at_once_more_for_its_last_merge(self):
+        alice = self.joiner("alice", None)
+        alice.merged = {"runs/py-7": {0, 1}}
+        self.assertEqual(alice.watched({"run": "runs/py-8"}, "runs/py-8"), {"runs/py-7", "runs/py-8"}, "the relay rolled before alice looked")
+        alice.merged["runs/py-8"] = set()
+        self.assertEqual(alice.watched({"run": "runs/py-8"}, "runs/py-8"), {"runs/py-8"}, "once")
 
     def test_an_unforeseen_error_is_logged_and_retried_not_fatal(self):
         alice = self.joiner("alice", None)

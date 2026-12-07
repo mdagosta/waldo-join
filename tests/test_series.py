@@ -91,6 +91,7 @@ class SeriesTest(World):
         self.flush()
         self.assertIsNotNone(self.relay.clone.text("series/live/requests/carol.yaml.sig"))
         self.assertIn("Signed-off-by: carol <carol@waldo.invalid>", self.relay.clone.git("log", "-1", "--format=%B", "origin/main"))
+        self.assertEqual(self.relay.clone.git("log", "-1", "--format=%s", "origin/main").strip(), "live: carol signed up")
         self.assertEqual(self.request("carol", key="mallory")[0], 409, "committed under another key")
         self.plan(admit=[self.public("bob")])
         status, body = self.request("mallory")
@@ -118,7 +119,8 @@ class SeriesTest(World):
         self.assertEqual(joiner.sidecar(self.relay.clone.text("runs/live-2/waldo-join.yaml")),
                          {"waldo": "a" * 40, "prompts": ["def hello():"], "mode": "raw", "provider": None})
         message = self.relay.clone.git("log", "-1", "--format=%B", "origin/main")
-        self.assertIn("ended early, after round 0, for carol", message)
+        self.assertTrue(message.startswith("live-2: rolled from live-1, round 0; carol joined\n"), message)
+        self.assertIn("Ended early, after round 0, for carol.", message)
         self.assertIn("Admitted: carol, series/live/requests/carol.yaml", message)
 
     def test_a_segment_rolls_on_its_last_round_and_not_when_paused(self):
@@ -131,7 +133,15 @@ class SeriesTest(World):
         self.relay.rolls()
         self.assertEqual(self.relay.page("live")["run"], "runs/live-2")
         self.assertEqual(list(joiner.identity_keys(joiner.join_block(self.relay.clone.text("runs/live-2/run.yaml")))), ["alice"])
-        self.assertNotIn("ended early", self.relay.clone.git("log", "-1", "--format=%B", "origin/main"))
+        self.assertEqual(self.relay.clone.git("log", "-1", "--format=%B", "origin/main").split("\n")[0], "live-2: rolled from live-1, round 0")
+
+    def test_a_batchs_subject_names_who_signed_up(self):
+        requests = [f"series/live/requests/{name}.yaml" for name in ("carol", "danny", "erin", "fay", "gus", "hal")]
+        record = "runs/live-1/rounds/round-0000/claims/py-a-1.yaml"
+        self.assertEqual(relay.subject([requests[0]]), "live: carol signed up")
+        self.assertEqual(relay.subject([requests[0], record, requests[1], record]), "live: carol and danny signed up; 2 record(s)")
+        self.assertEqual(relay.subject(requests + [record]), "live: carol, danny, erin and 3 others signed up; 1 record(s)")
+        self.assertEqual(relay.subject([record] * 4), "waldo-join: 4 record(s)")
 
     def raw_segment(self, name, body):
         self.push({f"runs/{name}/run.yaml": body})

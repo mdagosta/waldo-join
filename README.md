@@ -26,7 +26,7 @@ Leave that clone as it is: it updates itself, and only a clean `main` can. To ru
 it onto your PATH, for example `ln -s ~/.waldo/join/waldo-join/waldo-join ~/bin/`.
 
 It needs Python 3.9 or later; macOS's own `/usr/bin/python3` will do. The first time it asks for
-your name in runs, an email for sign-offs and a GPU throttle. Then it asks to join the series, or,
+your name in runs, an email for sign-offs and a GPU throttle. Then it signs up for the series, or,
 if the series has no plan or turns it down, prints a key line to send the organizer. The provider details in its model exports
 ([docs/MODEL-EXPORTS.md](https://github.com/openwaldo/waldo/blob/main/docs/MODEL-EXPORTS.md)) are
 the organizer's, named by each segment; until one does, waldo's example. It builds its own waldo, installs MLX, routes its pushes
@@ -66,12 +66,13 @@ organizer pushes `series/<series>.yaml`, JSON signed with their own key
  "early": 2, "admit": "anyone", "waldo": "main", "prompts": ["def hello():"], "mode": "raw"}
 ```
 
-Newcomers' waldo-join then asks to join with a signed request, and the relay, once a segment's last
+Newcomers' waldo-join then signs them up with a signed request, and the relay, once a segment's last
 round is decided, writes and announces the next one with them in it; a newcomer can end a segment
 early, once it has run `early` rounds. `admit` can list keys instead, `paused: true` stops it, and
 `drop` leaves identities out; raise `version` with each change. A rolled segment's first line names
-the merge it came from, and every waldo-join re-derives it before joining, so it can't be edited. A
-segment the organizer writes, the first or by `relay.py next` with the plan paused, they sign too:
+the merge it came from, and every waldo-join re-derives it before joining, so it can't be edited, and
+says who it adds: `carol joined py-hello-live-8`. A segment the organizer writes, the first or by
+`relay.py next` with the plan paused, they sign too:
 `ssh-keygen -Y sign -f <key> -n waldo-join-series runs/<run>/run.yaml runs/<run>/waldo-join.yaml`.
 
 `waldo-join` reaches the relay through `git-remote-relay`, beside it

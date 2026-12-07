@@ -253,6 +253,18 @@ def rebuilt(old, new, name, base, identities=None):
         raise ValueError("the new run file doesn't read back as the last one renamed and rebased")
 
 
+# A batch's subject: who signed up, by series, then how many records came with them.
+def subject(paths):
+    joining = {}
+    for path in paths:
+        if match := re.fullmatch(r"series/([^/]+)/requests/([^/]+)\.yaml", path):
+            joining.setdefault(match[1], []).append(match[2])
+    count = len(paths) - sum(map(len, joining.values()))
+    if not joining:
+        return f"waldo-join: {count} record(s)"
+    return "; ".join(f"{series}: {waldo_join().names(people)} signed up" for series, people in joining.items()) + (f"; {count} record(s)" if count else "")
+
+
 def sign_off(identity, signoffs):
     for line in signoffs if isinstance(signoffs, list) else []:
         match = isinstance(line, str) and SIGNOFF.fullmatch(line)
@@ -455,7 +467,7 @@ class Relay:
                 return 201, {"accepted": path}
             if found["key"] in held.values():
                 return 409, {"error": f"that key already joined {series} as " + next(name for name, key in held.items() if key == found["key"])}
-            self.db.execute("INSERT INTO queue VALUES (?, ?, ?, ?, ?)", (path, record, signature, f"{series}: {identity} asks to join", signoff))
+            self.db.execute("INSERT INTO queue VALUES (?, ?, ?, ?, ?)", (path, record, signature, f"{series}: {identity} signed up", signoff))
             return 201, {"accepted": path}
 
     def say(self, series, text):
@@ -525,10 +537,11 @@ class Relay:
         return run
 
     def commit_roll(self, series, last, run, run_text, sidecar, path, coming, ending, end, tip):
-        early = "" if end and end[0] == ending else f"; ended early, after round {ending}, for " + ", ".join(coming)
-        message = (f"{series}: {run}, rolled from {last}{early}\n\nThe plan: series/{series}.yaml at {tip[:12]}.\nThe base: {path}, "
-                   f"the merge round {ending} decided.\n" + "".join(f"Admitted: {identity}, series/{series}/requests/{identity}.yaml\n"
-                                                                    for identity in coming))
+        joiner, early = waldo_join(), "" if end and end[0] == ending else f"; ended early, after round {ending}, for " + ", ".join(coming)
+        message = (f"{run.split('/')[-1]}: rolled from {last.split('/')[-1]}, round {ending}" + (f"; {joiner.names(coming)} joined" if coming else "")
+                   + "\n\n" + (f"Ended early, after round {ending}, for {joiner.names(coming)}.\n" if early else "")
+                   + f"The plan: series/{series}.yaml at {tip[:12]}.\nThe base: {path}, the merge round {ending} decided.\n"
+                   + "".join(f"Admitted: {identity}, series/{series}/requests/{identity}.yaml\n" for identity in coming))
         self.committer.commit({f"{run}/run.yaml": run_text, f"{run}/waldo-join.yaml": sidecar}, message, parent=tip)
         print(f"{series}: rolling {last} into {run}{early}", file=sys.stderr)
 
@@ -615,11 +628,12 @@ class Relay:
         if not rows:
             return None
         self.clone.fetch()
-        files, messages, signoffs = {}, [], []
+        files, messages, signoffs, paths = {}, [], [], []
         for path, record, signature, message, signoff in rows:
             landed = self.clone.text(path)
             if landed is None:
                 files[path], files[path + ".sig"] = record, signature
+                paths.append(path)
                 messages.append(message)
                 signoffs += [] if signoff in signoffs else [signoff]
             elif landed != record:
@@ -629,7 +643,7 @@ class Relay:
             trailers = "".join(f"Signed-off-by: {signoff}\n" for signoff in signoffs)
             checked = self.clone.git("rev-parse", "--short=12", f"origin/{self.clone.branch}")
             attest = f"Each record is signed by its identity; the relay checked the signatures against the run files at {checked}.\n"
-            made = self.committer.commit(files, f"waldo-join: {len(messages)} record(s)\n\n" + "\n".join(messages) + "\n\n" + attest + "\n" + trailers)
+            made = self.committer.commit(files, subject(paths) + "\n\n" + "\n".join(messages) + "\n\n" + attest + "\n" + trailers)
             self.committed = self.now()
             self.clone.fetch()
         self.db.execute("DELETE FROM queue")

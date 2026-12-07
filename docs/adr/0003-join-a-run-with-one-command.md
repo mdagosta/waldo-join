@@ -59,7 +59,7 @@ thermostat.
   review, commit, push and announce; it pins only a decided merge, and
   checks the new files read back as written.
 - Until a segment lists it, `waldo-join` waits with the key line on screen, shown once. In a
-  series with a plan, it asks to join instead ([0004](0004-segments-roll-themselves.md)).
+  series with a plan, it signs up instead ([0004](0004-segments-roll-themselves.md)).
   A series that isn't announced yet is checked less often, from every minute
   to every five, and every minute again once it is.
   While the current segment finishes, a newcomer's `waldo-join` gets ready for

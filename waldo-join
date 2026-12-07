@@ -44,7 +44,7 @@ NETWORK = re.compile(r"(?i)could not resolve host|failed to connect|connection (
 BLUE, LAVENDER, GREEN, YELLOW, RED, CYAN = (0x5B, 0x8D, 0xEF), (0xAF, 0x87, 0xFF), (0x98, 0xC3, 0x79), (0xE5, 0xC0, 0x7B), (0xE0, 0x6C, 0x75), (0x56, 0xB6, 0xC2)
 GRAY = (0x9C, 0xA3, 0xAF)
 KINDS = {"round": ("▶", BLUE), "merged": ("✓", GREEN), "done": ("✓", GREEN), "enroll": ("?", YELLOW), "wait": ("→", YELLOW),
-         "queued": ("→", YELLOW), "warning": ("!", YELLOW), "online": ("✓", GREEN), "error": ("!", RED), "setup": (" ", CYAN),
+         "queued": ("→", YELLOW), "warning": ("!", YELLOW), "online": ("✓", GREEN), "joined": ("✓", GREEN), "error": ("!", RED), "setup": (" ", CYAN),
          "ready": (" ", CYAN), "store": (" ", CYAN), "prompt": (" ", CYAN), "update": (" ", CYAN)}
 WALDO_REPO = os.environ.get("WALDO_JOIN_WALDO_REPO", "https://github.com/openwaldo/waldo.git")
 UPDATE_REPO = os.environ.get("WALDO_JOIN_UPDATE_REPO", "https://github.com/mdagosta/waldo-join.git")
@@ -56,12 +56,13 @@ ESCAPES = {"0": "\0", "a": "\a", "b": "\b", "t": "\t", "\t": "\t", "n": "\n", "v
 
 class Log:
     def __init__(self, path):
-        self.path, self.lock = path, threading.Lock()
+        self.path, self.lock, self.header = path, threading.Lock(), None
 
     def write(self, source, text):
         with self.lock:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            if self.path.exists() and self.path.stat().st_size >= LOG_BYTES:
+            rotated = self.path.exists() and self.path.stat().st_size >= LOG_BYTES
+            if rotated:
                 for number in range(LOG_FILES - 1, 0, -1):
                     older = self.path.with_name(f"{self.path.name}.{number}")
                     if older.exists():
@@ -70,6 +71,8 @@ class Log:
                 self.path.with_name(f"{self.path.name}.{LOG_FILES}").unlink(missing_ok=True)
             stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
             with open(self.path, "a") as file:
+                if rotated and self.header:
+                    file.write(f"{stamp} {NAMESPACE}: {self.header}\n")
                 file.writelines(f"{stamp} {source}: {line}\n" for line in text.splitlines() or [""])
 
 
@@ -120,6 +123,13 @@ class Screen:
 def span(seconds):
     seconds = int(seconds)
     return f"{seconds // 3600}h{seconds % 3600 // 60:02d}m" if seconds >= 3600 else f"{seconds // 60}m" if seconds >= 60 else f"{seconds}s"
+
+
+def names(people):
+    people = list(people)
+    if len(people) > 3:
+        return f"{', '.join(people[:3])} and {len(people) - 3} others"
+    return f"{', '.join(people[:-1])} and {people[-1]}" if len(people) > 1 else "".join(people)
 
 
 def printable(text):
@@ -807,7 +817,9 @@ class Joiner:
         self.unit, self.saved, self.key_line, self.checked_update, self.refused = "", None, "", 0.0, None
         self.prepared, self.noted, self.failures, self.errors, self.completed, self.unsent = None, None, 0, 0, None, None
         self.offline, self.battery, self.clock, self.clock_lock = None, False, (time.time(), time.monotonic()), threading.Lock()
+        self.left, self.unanswered = set(), []
         self.started = subprocess.run(["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        screen.log.header = f"waldo-join {self.version(self.started)}"
 
     def check(self):
         python = home() / "python" / "bin"
@@ -836,7 +848,13 @@ class Joiner:
             status = self.status()
         if not status.get("ready"):
             sys.exit(f"waldo-join: waldo isn't ready: {'; '.join(status.get('reasons') or [])}")
+        say(screen.log.header, "setup")
         say(f"{self.identity} trains with {status['training']['execution']['backend']['name']} ({shutil.which('python3')}), throttle {self.budget}", "setup")
+
+    def version(self, commit):
+        subject = subprocess.run(["git", "-C", str(Path(__file__).resolve().parent), "log", "-1", "--format=%s", commit or "HEAD"],
+                                 capture_output=True, text=True).stdout.strip()
+        return f"{commit[:7]} ({subject})" if commit and subject else "(not a git checkout)"
 
     def run_waldo(self, *args, waldo=None, **options):
         done = subprocess.run([*(waldo or self.waldo), *args], capture_output=True, text=True, **options)
@@ -902,7 +920,7 @@ class Joiner:
         if status == 201:
             asked[self.args.url] = public
             self.answers.save()
-            say(f"asked to join {page['series']}; its next segment lists {self.identity}", "enroll")
+            say(f"signed up for {page['series']}; its next segment lists {self.identity}", "enroll")
             return True
         why = "" if status == 404 else f"{page.get('series')} refused the request: {printable(answer.get('error'))}"
         self.refused = (time.monotonic(), None if status == 409 else why)
@@ -1087,6 +1105,7 @@ class Joiner:
     def rederive(self, page, clone, run):
         text, written_sidecar = self.show(clone, f"{run}/run.yaml") or "", self.show(clone, f"{run}/waldo-join.yaml")
         series, seen = str(page.get("series")), hashlib.sha256(json.dumps([run, text, written_sidecar]).encode()).hexdigest()
+        joined = []
         if seen in self.answers.saved.setdefault("rederived", []):  # kept through a self-update, whose rule may differ
             return None
         header = re.match(r"# \S+: rolled by the relay from (runs/[a-z0-9][a-z0-9._-]*)/rounds/round-([0-9]{4,})/merges/\S+\.yaml\n", text)
@@ -1122,8 +1141,11 @@ class Joiner:
                 return f"{error}, to check the waldo {run} names; trying again"
             if back:
                 return f"{run} takes waldo back from {str(was)[:7]} to {str(waldo)[:7]}, so waldo-join won't join it; tell the organizer"
+            joined = [name for name in identity_keys(join_block(text)) if name not in identity_keys(join_block(last_text))]
         self.answers.saved["rederived"] = self.answers.saved["rederived"][-19:] + [seen]
         self.answers.save()
+        for name in joined:
+            say(f"{'you' if name == self.identity else name} joined {Path(run).name}", "joined")
         return None
 
     def sidecar(self, clone, run):
@@ -1388,7 +1410,8 @@ class Joiner:
         names = [merge["model"], f"{merge['model']}-{merge['model_sha256'][:12]}"]
         model = next((name for name in names if FILE.fullmatch(name) and (self.home / "models" / name).is_dir()), None)
         if not model:
-            return screen.note(f"prompts: {merge['model']} isn't on this machine; a closer's waldo-join answers them")
+            self.unanswered = [*self.unanswered, (merge, prompts, mode)][-3:]
+            return screen.note(f"prompts: {merge['model']} isn't on this machine yet; answering them once a pass fetches it")
         self.training.set()
         try:
             done = self.run_waldo("--json", "model", "chat", model, "--prompts", "--temperature", "0", "--max-tokens", "160",
@@ -1408,6 +1431,18 @@ class Joiner:
                 continue
             lines = [part[:120] for part in str(text).strip().splitlines()[:6]] or ["(nothing)"]
             say(f"> {str(prompt)[:120]}\n" + "\n".join("  " + part for part in lines), "prompt")
+
+    def answer(self):
+        waiting, self.unanswered = self.unanswered, []
+        for merge, prompts, mode in waiting:
+            self.chat(merge, prompts, mode)
+
+    # The segments to show merges from: the ones in play, and once more the one just left, whose last merge came with the roll.
+    def watched(self, page, where):
+        current = {page["run"]} | ({where} if where not in (None, "next") else set())
+        left = set(self.merged) - current - self.left
+        self.left |= left
+        return current | left
 
     def prepare(self, page, clone):
         following = page["next"]["run"]
@@ -1544,7 +1579,7 @@ class Joiner:
                 return False
         if self.unsent and self.unsent != where and not self.sync(page, clone, self.unsent, self.plan(clone, self.unsent), quiet=True):
             self.unsent = None
-        for run in {page["run"]} | ({where} if where not in (None, "next") else set()):
+        for run in sorted(self.watched(page, where)):
             if self.listed(clone, run, public):
                 plan = self.plan(clone, run)
                 self.merges(clone, run, plan, self.records(clone, run, plan)[0])
@@ -1578,7 +1613,9 @@ class Joiner:
                 records = self.records(clone, where, plan)[0]
                 ends = page.get("ends_after") if where == page["run"] else None
                 if isinstance(ends, int) and decided(records, plan, ends):
-                    self.note(f"{Path(where).name} ends after round {ends}, for a newcomer; waiting for the segment after it")
+                    waiting = [Path(path).stem for path in self.listing(clone, f"series/{page.get('series')}/requests") if path.endswith(".yaml")]
+                    waiting = names(name for name in waiting if name not in identity_keys(plan)) or "a newcomer"
+                    self.note(f"{Path(where).name} ends after round {ends}, for {waiting}; waiting for the segment after it")
                     self.display(f"waiting for the segment after {Path(where).name}, which ended early", "→")
                     self.rest(self.wait)
                     return False
@@ -1586,6 +1623,7 @@ class Joiner:
                 self.display(f"joining {Path(where).name}", "▶")
                 self.sync(page, clone, where, plan)
                 result = self.run_pass(page, clone, where)
+                self.answer()
                 unsent = self.sync(page, clone, where, plan)
                 self.unsent = where if unsent else None
                 if unsent and result != "offline":
@@ -1672,7 +1710,7 @@ class Joiner:
                 return say(f"waldo-join {new[:7]} failed its check; {self.started[:7]} keeps running and tries again in an hour", "update")
             if git("merge", "-q", "--ff-only", new).returncode:
                 return screen.note(f"update: can't fast-forward to {new[:7]}; trying again later")
-        say(f"waldo-join updated {self.started[:7]} -> {new[:7]}; restarting", "update")
+        say(f"waldo-join updated {self.started[:7]} -> {self.version(new)}; restarting", "update")
         os.environ["WALDO_JOIN_LEVEL"] = f"{self.level:.4f}"
         os.execv(sys.executable, [sys.executable, str(here / "waldo-join"), *sys.argv[1:]])
 
