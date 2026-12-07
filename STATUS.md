@@ -5,7 +5,8 @@ proved the plumbing; next, a training ladder whose rung 0 is a 20M code base (pl
 
 ## main
 Goal: the Mac's own work: soaking alice, bob and carol, review, merges, pushes, the relay.
-Next: a branch in the container answers plans/ladder.md's open questions and writes ADR 0006.
+Next: start rung 0 (ladder 9db6871): sign series/code.yaml, `relay.py start code`; identities run
+  `--waldo ~/.waldo/join/bin/waldo-99f5e9f`; bob's and carol's homes are `~/.waldo/join/homes/<name>`.
 Needs me: none.
 Found:
 - The merged line's "loss" is the units' held-out loss before and after training, not the merged
@@ -18,6 +19,6 @@ Found:
 - No client tests for the relay's 409 and 422 replies to a join request.
 - "<segment> ends after round N, for dave" shows even when round N was the segment's last anyway
   (live-31, 2026-12-06 20:28).
-- bob's, carol's and dave's homes are in the session scratchpad
-  (`/private/tmp/claude-501/.../scratchpad/<name>`), which macOS cleans; move them under
-  `~/.waldo/join/` like alice's after the soak.
+- Nothing prunes a joiner's packages: each identity's `models/` and `work/` and the store keep every
+  round forever (the soak left 175 GB per identity and 51 GB in `/var/tmp/waldo-join`, deleted
+  2026-12-07). Plan: plans/prune-as-it-goes.md.
