@@ -5,8 +5,9 @@ proved the plumbing; next, a training ladder whose rung 0 is a 20M code base (pl
 
 ## main
 Goal: the Mac's own work: soaking alice, bob and carol, review, merges, pushes, the relay.
-Next: start rung 0 (ladder 9db6871): sign series/code.yaml, `relay.py start code`; identities run
-  `--waldo ~/.waldo/join/bin/waldo-99f5e9f`; bob's and carol's homes are `~/.waldo/join/homes/<name>`.
+Next: code-1 soaks (ladder 0871026). After round 1 merges, restart alice, bob and carol on
+  `~/.waldo/join/bin/waldo-0345d61` (pruning), commands in `~/.waldo/join/code-1-launch.txt`; then
+  `du -sh` of each identity's `models/` and `work/` and of the store stays flat over a day.
 Needs me: none.
 Found:
 - The merged line's "loss" is the units' held-out loss before and after training, not the merged
