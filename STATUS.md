@@ -8,6 +8,7 @@ Goal: the Mac's own work: soaking alice, bob and carol, review, merges, pushes, 
 Next: code-1 soaks (ladder 0871026). After round 1 merges, restart alice, bob and carol on
   `~/.waldo/join/bin/waldo-0345d61` (pruning), commands in `~/.waldo/join/code-1-launch.txt`; then
   `du -sh` of each identity's `models/` and `work/` and of the store stays flat over a day.
+Later: the relay in epiphyte, on the managed Postgres (plans/relay-in-epiphyte.md).
 Needs me: none.
 Found:
 - The merged line's "loss" is the units' held-out loss before and after training, not the merged
