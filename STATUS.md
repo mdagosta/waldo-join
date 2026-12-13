@@ -5,10 +5,21 @@ proved the plumbing; next, a training ladder whose rung 0 is a 20M code base (pl
 
 ## main
 Goal: the Mac's own work: soaking alice, bob and carol, review, merges, pushes, the relay.
-Next: code-1 soaks (ladder 0871026). After round 1 merges, restart alice, bob and carol on
-  `~/.waldo/join/bin/waldo-0345d61` (pruning), commands in `~/.waldo/join/code-1-launch.txt`; then
-  `du -sh` of each identity's `models/` and `work/` and of the store stays flat over a day.
-Later: the relay in epiphyte, on the managed Postgres (plans/relay-in-epiphyte.md).
+Next: code-5 (arm A, the plain mean) resumed 2026-12-13 on /runs/code, the three on
+  `~/.waldo/join/bin/waldo-8ffc1fb`, commands in `~/.waldo/join/launch.txt`; its rounds 1-3 are the
+  control for diloco-1. b measured (2026-12-12): a round keeps ~32% of lockstep's drop, as language
+  units did (33%); idle fell to 1-15%. Plan c (ladder plans/outer-step-experiment.md): the round-0
+  sweep was flat from 1x to 1.6x (direction, not length); diloco-1 (DiLoCo, waldo-a26c4e4) went
+  3.185 to 3.129, 3.067, 2.995, 2.904, its drops growing each round. Merges to measure are copied
+  by hand into `~/.waldo/baseline/models` before join prunes them; `make yardstick` scores them.
+Then: many slices (plans/many-slices.md): 500 contributors means merging many corpus slices, some
+  heavy in one language. An offline curve of retention against the number of slices, mixed and
+  language-heavy, once code-5 ends.
+Order (the user, 2026-12-12): still experimenting. join-utils and join-diloco stay off waldo's main
+  for now; experiments run on `--waldo` builds. A Slack update to openwaldo comes first. Production
+  waits on the epiphyte incubator: finish building it and port the apps, then the relay in epiphyte,
+  on the managed Postgres (plans/relay-in-epiphyte.md); only once the relay runs reliably there do
+  the waldo branches go to main for real training.
 Needs me: none.
 Found:
 - The merged line's "loss" is the units' held-out loss before and after training, not the merged
