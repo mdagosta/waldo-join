@@ -10,7 +10,9 @@ Next: code-5 (arm A, the plain mean) resumed 2026-12-13 on /runs/code, the three
   control for diloco-1. b measured (2026-12-12): a round keeps ~32% of lockstep's drop, as language
   units did (33%); idle fell to 1-15%. Plan c (ladder plans/outer-step-experiment.md): the round-0
   sweep was flat from 1x to 1.6x (direction, not length); diloco-1 (DiLoCo, waldo-a26c4e4) went
-  3.185 to 3.129, 3.067, 2.995, 2.904, its drops growing each round. Merges to measure are copied
+  3.185 to 3.129, 3.067, 2.995, 2.904, its drops growing each round; code-5, the plain mean from
+  the same start, went 3.139, 3.109, 3.060, 3.012 (2026-12-14): DiLoCo ahead by 0.108, ten times
+  the seed noise. The units alone each scored worse than their base (3.28-3.33). Merges to measure are copied
   by hand into `~/.waldo/baseline/models` before join prunes them; `make yardstick` scores them.
 Then: many slices (plans/many-slices.md): 500 contributors means merging many corpus slices, some
   heavy in one language. An offline curve of retention against the number of slices, mixed and
