@@ -15,8 +15,11 @@ Next: code-5 (arm A, the plain mean) resumed 2026-12-13 on /runs/code, the three
   the seed noise. The units alone each scored worse than their base (3.28-3.33). Merges to measure are copied
   by hand into `~/.waldo/baseline/models` before join prunes them; `make yardstick` scores them.
 Then: many slices (plans/many-slices.md): 500 contributors means merging many corpus slices, some
-  heavy in one language. An offline curve of retention against the number of slices, mixed and
-  language-heavy, once code-5 ends.
+  heavy in one language. The offline pools ran 2026-12-15 (plans/slices-results.md). Mixed slices merge
+  well, with diminishing returns: 3.153, 3.135 and 3.130 at 4, 8 and 12. Balanced language-heavy slices
+  don't get back to the base: 3.210 at 12, 0.08 behind the mixed 12. The one-round outer step at 1.33 helps
+  mixed and hurts language. So deal each unit a mixed share. Closing takes 2-6 min a unit, nearly all
+  of it scoring; merging is 1.5 s a unit.
 Order (the user, 2026-12-12): still experimenting. join-utils and join-diloco stay off waldo's main
   for now; experiments run on `--waldo` builds. A Slack update to openwaldo comes first. Production
   waits on the epiphyte incubator: finish building it and port the apps, then the relay in epiphyte,
