@@ -7,8 +7,11 @@ proved the plumbing; next, a training ladder whose rung 0 is a 20M code base (pl
 Goal: the Mac's own work: soaking alice, bob and carol, review, merges, pushes, the relay.
 Next: ~22:45 2026-12-16, `du` the three and the store against the 2026-12-15 22:43 lines in
   `~/.waldo/join/code-1-du.txt`: if flat, ladder's last two steps (the week's soak, prune's flat
-  `du`) are met, and ladder goes to /merge. code-6 resumed in round 2 at 22:44 on ladder d8e715e and
-  `waldo-8ffc1fb` (`~/.waldo/join/launch.txt`), in the alice, bob and carol tabs of "waldo-join mac".
+  `du`) are met, and ladder goes to /merge. code-6 resumed in round 2, at 22:56 on ladder 7f4e395
+  (one shared `~/.waldo/lookaside`; bob's and carol's own caches deleted) and `waldo-8ffc1fb`
+  (`~/.waldo/join/launch.txt`), in the alice, bob, carol and relay tabs of "waldo-join mac"; the
+  relay restarted there 22:53 on ladder's relay.py. After code-6: diloco-2 (arm C, stop at 3.119);
+  when the GPU is idle, the 64-record check (ladder's Next).
   A scoring pass timed (plans/slices-results.md): ~0.31 s a record, ~14 s fixed; the cache saves
   ~29 s of 122. b measured (2026-12-12): a round keeps ~32% of lockstep's drop, as language
   units did (33%); idle fell to 1-15%. Plan c (ladder plans/outer-step-experiment.md): the round-0
@@ -30,13 +33,6 @@ Order (the user, 2026-12-12): still experimenting. join-utils and join-diloco st
   the waldo branches go to main for real training.
 Needs me: none.
 Found:
-- For ladder (2026-12-15): the shard cache isn't shared. waldo-join sets `lookaside.cache` to
-  `$HOME/.waldo/lookaside` (964bf83), and bob and carol run with their own HOME, so there are three
-  caches, ~1.4 GB each; each still retains its shards, so closing doesn't re-fetch. To see it:
-  `jq .lookaside` on each identity's waldo-config.json (bob's is
-  `~/.waldo/join/homes/bob/.waldo/join/bob/waldo-config.json`). Proposed: one cache for every
-  identity on a machine, e.g. beside `~/.waldo/join/bin` in the joining user's real home, or a
-  `--lookaside` flag that launch.txt passes to all three.
 - The merged line's "loss" is the units' held-out loss before and after training, not the merged
   model's (`announce`, waldo-join): live-31 round 2 read +550% from one unit (py-b, both replicas
   0.008). Label it, or score the merge itself.
