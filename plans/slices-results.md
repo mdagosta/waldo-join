@@ -82,3 +82,22 @@ on one closer, that's 8-25 hours, and the merge would be about 6 of those minute
 scoring: fewer held-out records per unit, closers splitting the scoring, or two-level closing (which
 splits it too). Two-level merging alone wouldn't save anything. These times also include the three
 closers competing for one GPU, so a closer on its own machine would be faster. That needs measuring.
+
+## A scoring pass, timed (2026-12-15)
+
+One `--evaluate-only` pass of the go probe on code-5's final merge, alone on the GPU, run as
+yardstick.py runs it, with the baseline's home on the shared, retained cache (`~/.waldo/lookaside`):
+
+| pass | records | seconds | held-out loss |
+|---|---:|---:|---:|
+| empty cache | 256 | 122 | 2.954 |
+| warm cache | 256 | 93 | 2.954 |
+| warm cache | 64 | 34 | 3.112 |
+
+- **Download:** about 29 s for 1.3 GB, six shards. The cache saves that much of each pass, a quarter.
+- **Per record:** about 0.31 s. **Fixed:** about 14 s (start, load, the index, re-hashing the cached
+  shards). Records are most of a pass, so one process for many passes would save little.
+- **64 records cut a pass to a third, but they score different records:** 3.112 against 2.954, a
+  0.16 shift. Closers compare models on the same records, so what matters is whether the differences
+  between models hold at 64. Next: score a few known models (code-5's and diloco-1's rounds) at 64 and
+  compare their gaps with the 256-record ones.
