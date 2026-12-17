@@ -1,5 +1,7 @@
 # The merge keeps a quarter of a round
 
+_A record, moved from plans/ on 2026-12-16: what was designed, built or measured. What's still open is in plans.md._
+
 code-1's rounds 1-4 (2026-12-08), held-out loss per unit, the units by language and the merge a
 plain mean of four (`weighted-mean-f32-v1`):
 
@@ -21,13 +23,13 @@ user picks:
 - [x] a. **The baseline**: one model, no join, the four languages mixed, as many tokens as a round's
   four units, scored on code-2 round 0's held-out records beside that round's merge. It says how
   far below "good" the merge really is; if it's close, the rest can wait. Below.
-- [ ] b. **Mixed units**: each unit a slice of every language (tools/rung0.py's layout; no waldo
+- [x] b. **Mixed units**: each unit a slice of every language (tools/rung0.py's layout; no waldo
   change). And a unit count for the round's tail: code-1 has four units for three identities, so
   each round one identity trains two back to back while the other two sit idle (round 3: python,
   rust and go in by 05:39, 05:58, 07:04; alice's typescript, claimed 05:39, 59% at 07:22), about
   1.5-2 h of a ~4.5 h round with two of three GPU shares idle. A count that divides by the
   identities (3 or 6), or more, smaller units, so the tail is short.
-- [ ] c. **DiLoCo's outer step**: Nesterov momentum ~0.9 on the averaged delta, outer learning rate
+- [x] c. **DiLoCo's outer step**: Nesterov momentum ~0.9 on the averaged delta, outer learning rate
   ~0.7, as a second named merge method beside `weighted-mean-f32-v1`, its momentum carried with the
   merge.
 
@@ -60,11 +62,11 @@ cp -R ~/.waldo/join/alice/models/waldo-code-1-r0004-merge-be3cc33fb133 ~/.waldo/
 waldo model list    # the merge, and nothing else
 
 # The run: the one command.
-waldo model train baseline-code-2-r0000-mixed plans/merge-baseline/train.yaml
+waldo model train baseline-code-2-r0000-mixed data/merge-baseline/train.yaml
 
 # Scoring, once it's trained: each unit's held-out loss.
 for unit in go python rust typescript; do
-  waldo --json model train baseline-code-2-r0000-mixed plans/merge-baseline/probe-$unit.yaml --evaluate-only
+  waldo --json model train baseline-code-2-r0000-mixed data/merge-baseline/probe-$unit.yaml --evaluate-only
 done
 ```
 

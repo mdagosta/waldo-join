@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Many slices (plans/many-slices.md): two pools of 12 units from one base, merged in subsets of 4, 8 and 12, scored.
+"""Many slices (docs/experiments/many-slices.md): two pools of 12 units from one base, merged in subsets of 4, 8 and 12, scored.
 
-  slices.py pools <permissive.yaml> <run.yaml> --tokens repo-tokens.json > plans/many-slices/pools.json
+  slices.py pools <permissive.yaml> <run.yaml> --tokens repo-tokens.json > data/many-slices/pools.json
   slices.py composes <pools.json> <run.yaml> <sweep compose> <dir>
   slices.py train <dir> [--pool mixed|language]
   slices.py merge <dir>
-  slices.py score <dir> [--probes plans/merge-baseline]
+  slices.py score <dir> [--probes data/merge-baseline]
   slices.py table <dir>
 
 pools deals them. The language pool: each language's repos, largest first, to whichever of its three slices holds
@@ -285,7 +285,7 @@ def main():
     commands.add_parser("merge").add_argument("directory")
     scoring = commands.add_parser("score")
     scoring.add_argument("directory")
-    scoring.add_argument("--probes", default=os.path.join(ROOT, "plans", "merge-baseline"))
+    scoring.add_argument("--probes", default=os.path.join(ROOT, "data", "merge-baseline"))
     commands.add_parser("table").add_argument("directory")
     drifting = commands.add_parser("drift")
     for name in ("template", "sweep", "directory"):

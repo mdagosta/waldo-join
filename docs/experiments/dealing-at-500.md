@@ -1,6 +1,8 @@
 # Dealing slices at 500: the relay's levers 2 and 4
 
-plans/many-slices.md's levers 2 (merge replicas first) and 4 (rotate slices across rounds), read
+_A record, moved from plans/ on 2026-12-16: what was designed, built or measured. What's still open is in plans.md._
+
+docs/experiments/many-slices.md's levers 2 (merge replicas first) and 4 (rotate slices across rounds), read
 against how join runs a round (join-diloco, 2026-12-13). A plan: no code until the slices pools'
 curve is in. Four things join already does change what the levers mean.
 
@@ -61,7 +63,7 @@ curve is in. Four things join already does change what the levers mean.
   pools' merges (4, 8, 12 at once, with `make slices-merge`'s times), minutes per unit merged and
   scored.
 
-## What the pools say (the Mac, 2026-12-15; plans/slices-results.md)
+## What the pools say (the Mac, 2026-12-15; docs/experiments/slices-results.md)
 
 - **Deal mixed slices.** Lever 1 holds. Balanced language-heavy units merge to 3.210 at 12, which is
   above the base (3.185) and 0.08 behind the mixed 12 (3.130), worse in every language. A language unit
@@ -111,17 +113,17 @@ So, at the sizes in view:
   downloaded up to 1.15 GB for every pass. The three identities likely share the default cache, so
   they also deleted shards from under each other. waldo-join now sets it for each identity, with
   `lookaside.cache` at `~/.waldo/lookaside`: one cache they share (fetches are atomic), kept where
-  macOS doesn't clear it as it does `$TMPDIR` (plans/ladder.md had this for rung 0's data), under
+  macOS doesn't clear it as it does `$TMPDIR` (docs/ladder.md had this for rung 0's data), under
   the default 20 GiB bound. The baseline's home (the yardstick, `make slices`) wants the same, and
   then it shares that cache: `WALDO_CONFIG=~/.waldo/baseline/waldo-config.json $WALDO config set
   lookaside.cache.retain-completed true`, and `... config set lookaside.cache ~/.waldo/lookaside`.
   But `~` was each identity's own HOME, so the Mac found three caches, ~1.4 GB each (2026-12-15).
   waldo-join now takes the account's home from the system, not `$HOME` (23a94ba).
-- [x] The Mac: one pass timed alone on the GPU (2026-12-15; plans/slices-results.md, "A scoring
+- [x] The Mac: one pass timed alone on the GPU (2026-12-15; docs/experiments/slices-results.md, "A scoring
   pass, timed"). About 0.31 s a record and 14 s fixed; the cache saves about 29 s of 122. Records
   are most of a pass, so one process for many passes would save little: that lever is out. 64
   records cut a pass to a third, but they score other records (3.112 against 2.954).
-- [ ] The Mac: score known models at 64 records, and check their gaps against the 256-record ones:
-  code-5's and diloco-1's round merges, whose 256-record losses are in plans/outer-step-experiment.md.
+- Open, in plans.md: The Mac: score known models at 64 records, and check their gaps against the 256-record ones:
+  code-5's and diloco-1's round merges, whose 256-record losses are in docs/experiments/outer-step-experiment.md.
   If the order and the gaps hold, to within the 0.01 seed noise, closers can score 64 records, and a
   unit closes in about a third of the time.

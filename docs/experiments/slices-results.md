@@ -1,7 +1,9 @@
 # Slices results (the Mac, 2026-12-15)
 
-Results from the offline pools in plans/many-slices.md (ladder `tools/slices.py`, `make slices-*`),
-and closing times for dealing-at-500 (ladder plans/dealing-at-500.md). Mac-owned; waldo-dev reads it
+_A record, moved from plans/ on 2026-12-16: what was designed, built or measured. What's still open is in plans.md._
+
+Results from the offline pools in docs/experiments/many-slices.md (ladder `tools/slices.py`, `make slices-*`),
+and closing times for dealing-at-500 (ladder docs/experiments/dealing-at-500.md). Mac-owned; waldo-dev reads it
 from main.
 
 ## The pools' table

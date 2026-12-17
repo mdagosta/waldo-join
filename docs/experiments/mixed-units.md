@@ -1,5 +1,7 @@
 # Mixed units, and one yardstick for every merge after
 
+_A record, moved from plans/ on 2026-12-16: what was designed, built or measured. What's still open is in plans.md._
+
 From [merge-keeps-a-quarter.md](merge-keeps-a-quarter.md): code-2 round 0's merge is 4.968 where four
 identities in lockstep would be 4.188 and one model alone 3.693, all from code-1's final merge on
 64M tokens. And one model on every language mixed beats each language's own unit on that language,
@@ -10,14 +12,14 @@ A plan before code: the user reads this before any of it runs.
 ## The yardstick
 
 Every merge after is scored on the same records: code-2 round 0's four probes,
-`plans/merge-baseline/probe-<unit>.yaml`, with `base.model` swapped for the merge. The segments' own
+`data/merge-baseline/probe-<unit>.yaml`, with `base.model` swapped for the merge. The segments' own
 held-out sets differ (join seeds each by segment, round and unit), so their losses don't compare
 across segments; these do, with each other and with the baselines.
 
 - `tools/yardstick.py <model>`: for each probe, a copy naming `<model>` as its base, then
   `waldo --json model train <model> <copy> --evaluate-only`, as join's closers score; prints each
   unit's `heldout_loss` and the mean, beside the baselines' 4.188 (sync) and 3.693 (serial).
-- It checks each answer's `evaluation_set.sha256` against `plans/merge-baseline/yardstick.json`,
+- It checks each answer's `evaluation_set.sha256` against `data/merge-baseline/yardstick.json`,
   the four from code-2 round 0's merge record, and refuses a mismatch: a probe that scores other
   records isn't the yardstick. The Mac's Claude fills in the four once (it has the record).
 - `make yardstick MODEL=<name>`, with `WALDO_CONFIG` naming the home that holds the model.
@@ -35,7 +37,7 @@ scored on, and a unit count that divides by the identities, so a round has no ta
 Mac's last note: four units for three identities left one training two back to back while two sat
 idle, 1.5-2 h of a ~4.5 h round).
 
-- **The layout**: `tools/rung0.py --mixed 6 --tokens plans/repo-tokens.json` deals the repos into
+- **The layout**: `tools/rung0.py --mixed 6 --tokens data/repo-tokens.json` deals the repos into
   units `mix-1` to `mix-6`: each language's repos (go, python, rust, typescript), largest first by
   their kept tokens, each to the unit holding the fewest tokens of that language, ties to the unit
   with the fewest in all. It's reproducible, and every unit gets a share of every language. No
@@ -50,7 +52,7 @@ idle, 1.5-2 h of a ~4.5 h round).
 - **The gate**: its `heldout_loss_at_most` is a map by unit, and the units change names, so the map
   becomes `{mix-1: 0.5, ..., mix-6: 0.5}`, still out of reach as plan version 1 has it.
 - **Repo sizes**: the check, on each repo's kept tokens (`make repo-tokens`, from the manifest's
-  five shards, into `plans/repo-tokens.json`), was: if one unit has more than twice another's of a
+  five shards, into `data/repo-tokens.json`), was: if one unit has more than twice another's of a
   language, deal another way. Dealing by name failed it badly: one unit had 0.5M of Rust and
   another 49.5M (103x), and Go 4.9M against 69.8M. Largest first, in turn, still left Rust at 8x.
   One repo per language is bigger than an even share (kubernetes 57M of Go's 188M, rust-lang/rust
@@ -72,7 +74,7 @@ idle, 1.5-2 h of a ~4.5 h round).
 - **A new plan version** (ADR 0006): `series/code/base-20m/run.yaml` rewritten by
   `make rung0 MIXED=6`, `series/code.yaml` at `version: 2` with the template's new sha256
   (`make pin`), signed by the user. It takes effect at the next roll; the merge method stays
-  `weighted-mean-f32-v1`. The parked "plan version 2" in [ladder.md](ladder.md) (the real gate,
+  `weighted-mean-f32-v1`. The parked "plan version 2" in [ladder.md](../ladder.md) (the real gate,
   the provider, replicas) stays parked and becomes version 3; this version changes only the units,
   their tokens and the gate's keys.
 - **Tests first**: `rung0.py --mixed 6` on a small manifest gives the dealt units, the same twice;
@@ -93,7 +95,7 @@ otherwise c is next either way.
 - [x] The user reads this plan, and `docs/JOIN-DILOCO-PLAN.md` on waldo's `join-diloco`: agreed, 2026-12-11.
 - [x] The yardstick: `tools/yardstick.py`, its test, `make yardstick` (2026-12-11). `$WALDO` names
   the waldo build to run (the soak's `--waldo` one); `waldo` on the PATH by default.
-- [x] The Mac fills in `plans/merge-baseline/yardstick.json` (each unit's `evaluation_set_sha256`
+- [x] The Mac fills in `data/merge-baseline/yardstick.json` (each unit's `evaluation_set_sha256`
   from code-2 round 0's merge record; ladder 463f8f9) and checks it on a baseline: the sync model
   scores 4.188 exactly (2026-12-10). Code-2 round 0's merge itself was pruned long ago; the
   baselines, kept in `~/.waldo/baseline/models`, are the check.
@@ -131,7 +133,7 @@ typescript 2.977 / 3.166.
   units' dilution, not a better merge. The third belongs to merging independent runs, whatever
   the split, so c (DiLoCo's outer step) is the next lever.
 - **Mixed units did shrink the wait**: the worst identity's idle went from 31% to 15%
-  ([slowest-identity.md](slowest-identity.md)).
+  (plans.md, "A round waits on its slowest identity").
 - **The comparison's caution:** a unit trains 341 steps of 32 sequences, the sync baseline 512
   steps of 128. Same tokens, but lockstep gets 1.5x the serial steps (waldito's rule: match
   serial steps, not tokens), and its training may include some of the yardstick's held-out

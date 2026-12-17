@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""How long each identity sat idle in a segment's rounds, from its records (plans/slowest-identity.md).
+"""How long each identity sat idle in a segment's rounds, from its records (plans.md).
 
   idle.py <runs clone>/runs/<run> ...
 

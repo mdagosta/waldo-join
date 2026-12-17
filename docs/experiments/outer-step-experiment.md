@@ -1,11 +1,13 @@
 # c, the outer step: an experiment, not a base
 
+_A record, moved from plans/ on 2026-12-16: what was designed, built or measured. What's still open is in plans.md._
+
 The user (2026-12-12): enough odd moves have gone into the code series that it's no longer a clean
 pretraining base; it's an experiment, and spending time and GPU to measure the methods is fine.
 So c is run to answer a question, and each arm starts where it answers it best.
 
 **The question:** b showed one round of join keeps about a third of lockstep's drop on the same
-tokens, whatever the split (plans/mixed-units.md, "b's result"). Does DiLoCo's outer step keep
+tokens, whatever the split (docs/experiments/mixed-units.md, "b's result"). Does DiLoCo's outer step keep
 more, and how much of the gap to lockstep is real once lockstep gets no more serial steps than a
 unit does?
 
@@ -201,7 +203,7 @@ run, so a longer segment (six rounds) would show more of it, at a day and a half
 DiLoCo's step is ahead by 0.108 after four rounds, ten times the seed noise. Its lead grows every
 round (0.010, 0.042, 0.065, 0.108) as its momentum builds. So arm C's merge is B's.
 
-One-round merges of the slices pools (plans/slices-results.md) add a caution. With no momentum, the
+One-round merges of the slices pools (docs/experiments/slices-results.md) add a caution. With no momentum, the
 outer step at 1.33 helps mixed units a little (0.009 at 12) and hurts language-heavy units (0.036
 at 12, 0.069 at 4). Scaling the mean delta scales the units' disagreement as well. diloco's units
 are mixed, so this doesn't touch B's result, but a relay that deals skewed slices would make the
@@ -287,7 +289,7 @@ B first: diloco-1 has run since 15:24 CST 2026-12-12 (runs repo c523452), alice,
 merge are saved, the relay won't roll it, and join prunes code-4, not code-5. It resumes after
 diloco-1, the three restarted on /runs/code. Both start from code-4's final merge, so the order
 doesn't matter. Then C. The matched lockstep (3) whenever the GPU has a gap. One GPU: arms run one
-at a time, on `--waldo` builds. Nothing waits on waldo's main (STATUS.md, "The order").
+at a time, on `--waldo` builds. Nothing waits on waldo's main (status.md, "The order").
 
 ## Steps
 
@@ -303,7 +305,7 @@ at a time, on `--waldo` builds. Nothing waits on waldo's main (STATUS.md, "The o
 - [x] Arm C picked: half-length rounds; `relay.py branch --rounds` writes it (2026-12-13).
 - [x] `make drift` (the Mac, 2026-12-14): the restart, not drift. Arm C again: the units' peak lr
   halved, 4 rounds of 341 steps; half-length rounds dropped.
-- [ ] diloco-2 written with B's merge and `learning_rate: 0.0003`, announced now that code-5 and the
+- Open, in plans.md: diloco-2 written with B's merge and `learning_rate: 0.0003`, announced now that code-5 and the
   slices pools are done; stopped after round 0 unless its merge is at 3.119 or lower.
-- [ ] The matched lockstep baseline, from code-4's final merge: drops compare only at one starting
+- Open, in plans.md: The matched lockstep baseline, from code-4's final merge: drops compare only at one starting
   loss, and the first baseline started from code-3's (3.522).

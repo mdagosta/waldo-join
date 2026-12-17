@@ -1,5 +1,7 @@
 # A training ladder, and its rung 0
 
+_A record, moved from plans/ on 2026-12-16: what was designed, built or measured. What's still open is in plans.md._
+
 Agreed with the user on 2026-12-06; rung 0's data changed to code/permissive on 2026-12-07.
 Built 2026-12-07 ("Rung 0 as built", "Steps"); next, a soak of about a week with alice, bob and
 carol on the one Mac.
@@ -26,7 +28,7 @@ promotion gate fixed before training. Only a passing rung moves the series on.
 | Rung | What | Gate |
 |---|---|---|
 | 0 | A code tokenizer, then one dense base pretrained on code/permissive, a unit per language (Python, TypeScript with web, Go, Rust) | held-out loss per language |
-| later | More data: stack-v2-edu by language (plans/split-stack-v2-edu.md), keep pretraining | same, better |
+| later | More data: stack-v2-edu by language (plans.md), keep pretraining | same, better |
 | later | Grow it (`waldo model grow`, branch model-growth 09ba0c4, once join accepts a grown base), keep pretraining | same, better |
 | later | Fine-tuning per language (like python-programs) | executable checks, like `evaluate_python.py` |
 | maybe | Per-language branches from the base; an MoE (Branch-Train-MiX style) once waldo has one | |
@@ -57,7 +59,7 @@ Shape it as you see fit; this is the intent.
 
 Rung 0 trains on `code/permissive` alone: the corpus the soak already uses, 5 shards, 1.16 GB,
 one download that every identity shares. stack-v2-edu (62.9B tokens, 246 shards, 67.8 GB) waits
-for a later rung; what it needs is in open question 3 and plans/split-stack-v2-edu.md.
+for a later rung; what it needs is in open question 3 and plans.md.
 
 permissive is 200 repos at pinned commits, 2.1B cl100k tokens. **Each repo is tagged with one
 language** in the manifest's `sources:` (40 Python, 31 Go, 30 TypeScript, 22 JavaScript, 15 Rust,
@@ -205,7 +207,7 @@ there. stack-v2-edu, for a later rung, needs more (question 3).
      Still to measure: each use re-hashes every shard (about 68 GB per training and probe),
      and whether a unit with a filter reads through the other languages' shards. It doesn't
      split the units by language: join still can't. Splitting the index instead is parked in
-     plans/split-stack-v2-edu.md.
+     plans.md.
 
 4. **Tokenizer: train it once with waldo, then pin the file.** waldo trains a byte-BPE from a
    compose's `architecture.tokenizer.training` (corpora, filter, sample_bytes, seed;
@@ -265,7 +267,7 @@ Staged in this repo as the runs repo lays it out: `series/code.yaml` (the plan, 
 - **waldo**: the plan stamps main's head, but rung 0 needs join-utils (the tokenizer beside the run
   file, the per-unit gate): every identity runs `waldo-join --waldo <a join-utils build>`. That
   stays so while the series is an experiment (the user, 2026-12-12): waldo's branches go to main
-  only after the relay runs reliably in epiphyte (STATUS.md, "The order").
+  only after the relay runs reliably in epiphyte (status.md, "The order").
 
 ## Plan version 2, for later (2026-12-07)
 
@@ -297,5 +299,5 @@ code-1 runs version 1 until then.
   rehearsed: `relay.py start` on a scratch runs repo, and join-utils' `LoadRun` on the segment it
   wrote (every unit's compose loads; the gate reads per unit; the pin covers the tokenizer).
 - [x] The week's soak on alice, bob and carol (code-1 to code-7, 2026-12-07 to 2026-12-16); the mix
-  was resized to mixed units (plans/mixed-units.md). The gate (held-out loss at most 0.5) never
+  was resized to mixed units (docs/experiments/mixed-units.md). The gate (held-out loss at most 0.5) never
   passed, so a climb ran only in tests: a plan setting to change.

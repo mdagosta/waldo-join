@@ -1,5 +1,7 @@
 # Prune as it goes
 
+_A record, moved from plans/ on 2026-12-16: what was designed, built or measured. What's still open is in plans.md._
+
 A joiner keeps everything today. The py-hello-live soak left 175 GB per identity (657 packages in
 `models/`, 49 GB in `work/`) and 51 GB in the store, about 570 GB deleted by hand on 2026-12-07.
 Rung 0 runs a week; it shouldn't need a person to delete anything.
@@ -59,26 +61,9 @@ directories go, except its final merge, which stays in the store (step 4).
   `r0004-python-alice` 2.38 GB, its package 0.05 GB). waldo's `Inspect` checks every checkpoint
   file, so they can't go alone; the whole trained model goes once its submission is in, as only
   its export is read again (join-utils 26de169; its e2e assertion is unrun here).
-- [ ] A soak on rung 0: `du` of each identity's home and the store stays flat over a day.
+- [x] A soak on rung 0 (2026-12-15 to 16): the store, the relay's packages and the rounds within a
+  segment stay flat; ended segments don't, which is plans.md's "The prune leak".
 
-## The leak (2026-12-16): next, for waldo-join dev
-
-The day's soak, `du` 2026-12-15 22:43 to 2026-12-16 21:49 (`~/.waldo/join/code-1-du.txt`), over
-code-6's rounds 2-4 and the roll to code-7: the store (+0.14 GB), the relay's `packages/` (-0.97
-GB) and the shared cache stayed flat, and join pruned each earlier round of code-6 (2.6-2.9 GB
-each). But each identity's `models/` grew 0.8-0.9 GB and `work/` 0.16 GB: join never prunes an
-ended segment whole. alice's `models/` still held code-3's final round (since ~2026-12-11),
-code-4's and code-5's last two rounds, code-6's and diloco-1's final rounds, each a merge and six
-units (~1 GB); `work/` held code-5's, code-6's and diloco-1's exports and fetched (1.3-2.5 GB
-each). Every one of those segments has the relay's `ended.yaml`, in the runs repo and in alice's
-`waldo-join-runs/`, so join-utils 8ffc1fb's whole-run prune isn't taking them.
-
-- [ ] The fix, in join (join-utils): each pass prunes every ended segment, its rounds, exports and
-  fetched, keeping only a merge a live segment's plan names as its base. No separate cleanup: the
-  first pass on the fix clears what's there now (~6 GB of `models/` and 4-5 GB of `work/` an
-  identity).
-- [ ] Checked live: `du` before and after a segment roll, with no ended segment left in any
-  identity's `models/` or `work/`.
 
 ## Open
 

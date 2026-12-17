@@ -6,7 +6,7 @@
 A unit is a language's repos, by each repo's language in the manifest's sources; repos in other
 languages are left out. With --mixed, N units mix-1 to mix-N each take a share of every language:
 each language's repos, largest first by their kept tokens, go to the unit holding the fewest
-tokens of that language, ties to the unit with the fewest in all (plans/mixed-units.md). The
+tokens of that language, ties to the unit with the fewest in all (docs/experiments/mixed-units.md). The
 filter keeps files by extension, on record metadata source_path
 (<repo-dir>/<path>): waldo matches it with path.Match, whose * stops at a slash, so each extension
 needs a glob per depth. Each part goes between a line ending `# make rung0: <part>` and the next

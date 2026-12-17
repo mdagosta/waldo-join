@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Scores a model on the yardstick: code-2 round 0's held-out records, a probe for each unit (plans/mixed-units.md).
+"""Scores a model on the yardstick: code-2 round 0's held-out records, a probe for each unit (docs/experiments/mixed-units.md).
 
-  yardstick.py <model> [--probes plans/merge-baseline]
+  yardstick.py <model> [--probes data/merge-baseline]
 
 For each probe-<unit>.yaml, a copy naming <model> as its base, scored as join's closers score: waldo --json model
 train <model> <copy> --evaluate-only, with $WALDO as waldo and WALDO_CONFIG naming the home that holds the model.
@@ -18,14 +18,14 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-BASELINES = "sync 4.188, serial 3.693; code-2 round 0's merge was 4.968"  # plans/merge-keeps-a-quarter.md
+BASELINES = "sync 4.188, serial 3.693; code-2 round 0's merge was 4.968"  # docs/experiments/merge-keeps-a-quarter.md
 BASE = re.compile(r"\nbase:\n    model: [^\n]+\n\Z")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("model")
-    parser.add_argument("--probes", default=os.path.join(ROOT, "plans", "merge-baseline"))
+    parser.add_argument("--probes", default=os.path.join(ROOT, "data", "merge-baseline"))
     args = parser.parse_args()
     with open(os.path.join(args.probes, "yardstick.json")) as file:
         expected = json.load(file)["sha256"]
