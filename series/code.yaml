@@ -1,0 +1,30 @@
+{
+  "kind": "waldo-join-series",
+  "schema": 1,
+  "series": "code",
+  "version": 2,
+  "organizer": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINNObc0LzmvTbp1BKQovnCr1l3S9mRMCbbwk2P8QnA0p",
+  "early": 2,
+  "admit": "anyone",
+  "waldo": "main",
+  "mode": "raw",
+  "prompts": [
+    "def fibonacci(n):\n",
+    "package main\n\nimport \"fmt\"\n\nfunc main() {\n",
+    "fn main() {\n",
+    "export function debounce("
+  ],
+  "ladder": [
+    {
+      "rung": "base-20m",
+      "template": {
+        "path": "series/code/base-20m/run.yaml",
+        "sha256": "7bc4953033d007e0746a36036329200bb543621c2af3fe6895872ea65a79de71"
+      },
+      "files": {
+        "tokenizer.json": "b3465562fa85b5af38ac55e14d123382837bb5eccb8148cc82b0e217df8eaa55"
+      },
+      "rounds": 40
+    }
+  ]
+}

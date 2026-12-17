@@ -5,6 +5,8 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import pwd
+import re
 import subprocess
 import sys
 import threading
@@ -97,10 +99,14 @@ class WaldoJoinTest(World):
             with open(os.path.join(root, "home", ".waldo", "join", identity, "waldo-config.json")) as file:
                 settings = json.load(file)
             self.assertEqual(settings["gpu.throttle"], "0.2500", "the thermostat's start: half the throttle")
+            self.assertEqual(settings["training.checkpoint-minutes"], "15", "a save every 15 minutes, however slow the steps")
+            self.assertEqual(settings["lookaside.cache.retain-completed"], "true", "a unit's shards stay for its next pass")
+            self.assertEqual(settings["lookaside.cache"], os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".waldo", "lookaside"),
+                             "one cache for the account's identities, whatever HOME each runs with, where macOS doesn't clear it")
             self.assertEqual(settings["disclosure.provider"], os.path.join(root, "provider.json"), "join's exports need the user's provider")
             self.assertEqual(os.stat(file.name).st_mode & 0o777, 0o600, "it can hold an API key")
             output = self.output(root)
-            self.assertIn(f"{SEGMENT} round 0 merged: 1 unit(s), 0 dropped; loss 2 -> 1.5 (-25.0%); yours u0 1.500", output)
+            self.assertIn(f"{SEGMENT} round 1/1 merged: 1 unit(s), 0 dropped; loss 2 -> 1.5 (-25.0%); yours u0 1.500", output)
             self.assertNotIn("\x1b", output)
             with open(os.path.join(root, "home", ".waldo", "join", "logs", f"{identity}.log")) as file:
                 log = file.read()
@@ -142,7 +148,7 @@ class WaldoJoinTest(World):
         machines = {identity: self.machine(identity) for identity in ("alice", "bob", "carol")}
         following = waldo_join.next_name(SEGMENT)
         self.until(lambda: "signed up for python; its next segment lists carol" in self.output(machines["carol"][0]), "carol to sign up")
-        self.until(lambda: all(f"{following} round 0 merged" in self.output(root) for root, _ in machines.values()), "the rolled segment's round")
+        self.until(lambda: all(f"{following} round 1 merged" in self.output(root) for root, _ in machines.values()), "the rolled segment's round, of no total: its run file names no rounds")
         listed = waldo_join.identity_keys(waldo_join.join_block(self.relay.clone.git("show", f"origin/main:runs/{following}/run.yaml")))
         self.assertEqual(list(listed), ["alice", "bob", "carol"])
         self.assertIn("python's plan is signed by", self.output(machines["alice"][0]), "a reader re-derived it")
@@ -176,7 +182,7 @@ class WaldoJoinTest(World):
             self.relay.db.execute("UPDATE segments SET ends_after = 0")
         with unittest.mock.patch("builtins.print"):
             self.assertFalse(alice.turn(public))
-            self.assertIn("ends after round 0, for carol", alice.noted)
+            self.assertIn("ends after round 1/1, for carol", alice.noted)
             updates = []
             alice.update = lambda: updates.append(1)
             with unittest.mock.patch.object(waldo_join, "PROTOCOL", 0):
@@ -184,6 +190,21 @@ class WaldoJoinTest(World):
                 alice.turn(public)
         self.assertEqual(updates, [1], "an update at once, then every 5 minutes")
         self.assertIn("follows rules newer than this waldo-join's", alice.noted)
+
+    # join would take an edited run file as a new run from round 0, and the relay takes none of its records: no pass starts.
+    def test_a_segment_edited_after_its_rounds_began_starts_nothing(self):
+        self.add_run(SEGMENT, self.keys, "  closers: 1\n")
+        self.relay.announce("python", f"runs/{SEGMENT}")
+        alice = self.joiner("alice", None)
+        public = public_key(self.keys["alice"])
+        alice.run_pass = lambda *args: self.fail("no step in an edited segment")
+        self.signed(f"runs/{SEGMENT}/rounds/round-0000/claims/close-1.yaml", {"kind": "waldo-join-claim", "schema": 1, "run": SEGMENT,
+                                                                             "round": 0, "slot": "close-1", "attempt": 1, "identity": "alice"}, "alice")
+        git(os.path.join(self.tmp, "seed"), "pull", "-q", "origin", "main")
+        self.add_file(f"runs/{SEGMENT}/run.yaml", self.relay.clone.text(f"runs/{SEGMENT}/run.yaml").replace("  closers: 1\n", "  closers: 2\n"))
+        with unittest.mock.patch("builtins.print"):
+            self.assertFalse(alice.turn(public))
+        self.assertIn(f"runs/{SEGMENT}/run.yaml or a file beside it changed after its rounds began", alice.noted)
 
     def planned_series(self, **fields):
         organizer = os.path.join(self.tmp, "organizer.key")
@@ -231,6 +252,21 @@ class WaldoJoinTest(World):
         self.assertEqual(sum(getattr(call.args[0], "method", None) == "POST" for call in opened.call_args_list), 1, "one request")
         self.assertRegex(carol.refused[1], "python refused the request")
 
+    # 409: the name or key is someone else's in the series, so no key line to send, only the relay's error; 422: the
+    # request itself won't do, and the key line shows with why. Either way it asks again only after 10 minutes.
+    def test_a_join_request_the_relay_answers_409_or_422_waits_or_shows_why(self):
+        self.planned_series()
+        self.add_run(SEGMENT, self.keys, "  closers: 1\n")
+        self.relay.announce("python", f"runs/{SEGMENT}")
+        alice, carol = self.joiner("alice", None), self.joiner("carol", None)
+        carol.email = "carol"
+        with unittest.mock.patch("builtins.print") as printed:
+            replies = [(joiner, joiner.ask_to_join(joiner.page(), joiner.enroll())) for joiner in (alice, carol)]
+            self.assertEqual([joiner.ask_to_join(joiner.page(), "") for joiner, _ in replies], [reply for _, reply in replies], "not asked again")
+        self.assertIsNone(replies[0][1], "alice, with a key the segment doesn't list for her: waits")
+        self.assertIn("alice is taken in python, with another key", str(printed.call_args_list))
+        self.assertEqual(replies[1][1], "python refused the request: it needs an identity, an ssh key, an email and a time")
+
     def test_a_rolled_segment_cant_take_waldo_back(self):
         self.planned_series()
         self.add_run(SEGMENT, self.keys, f"  closers: 1\n  rounds: {{pretrain: 1}}\n  base: {{model: old, url: 'file:///s/old', model_sha256: {'e' * 64}, "
@@ -240,7 +276,7 @@ class WaldoJoinTest(World):
         self.signed(f"{rounds}/claims/close-1.yaml", {"kind": "waldo-join-claim", "schema": 1, "run": SEGMENT, "round": 0, "slot": "close-1",
                                                       "attempt": 1, "identity": "alice"}, "alice")
         self.signed(f"{rounds}/merges/alice.yaml", {"kind": "waldo-join-merge", "schema": 1, "run": SEGMENT, "round": 0, "identity": "alice",
-                                                    "model": "m0", "url": "file:///s/m0", "model_sha256": "a" * 64,
+                                                    "model": "m0", "url": "file:///s/m0", "base_sha256": "e" * 64, "model_sha256": "a" * 64,
                                                     "files": {"model.safetensors": "a" * 64}}, "alice")
         self.relay.announce("python", f"runs/{SEGMENT}")
         following = f"runs/{waldo_join.next_name(SEGMENT)}"
@@ -255,6 +291,77 @@ class WaldoJoinTest(World):
             dave.builds.descends = lambda old, new: (old, new) == ("b" * 40, "a" * 40)
             self.assertIsNone(dave.rederive({"series": "python"}, clone, following))
 
+    # A two-rung ladder for the python series, its first segment written by relay.py start and signed by the organizer.
+    def laddered(self, sign_files=True):
+        template = ("kind: waldo-model-compose\njoin:\n  closers: 1\n  rounds: {pretrain: 1}\n"
+                    "  gates:\n    - {after: pretrain, heldout_loss_at_most: {u0: 1.5}, extra_rounds: 0}\n")
+        ladder = []
+        for rung in ("r0", "r1"):
+            os.makedirs(os.path.join(self.tmp, "seed", "series", "python", rung), exist_ok=True)
+            self.add_file(f"series/python/{rung}/run.yaml", template)
+            self.add_file(f"series/python/{rung}/tokenizer.json", f'{{"rung": "{rung}"}}\n')
+            ladder.append({"rung": rung, "template": {"path": f"series/python/{rung}/run.yaml", "sha256": hashlib.sha256(template.encode()).hexdigest()},
+                           "files": {"tokenizer.json": hashlib.sha256(f'{{"rung": "{rung}"}}\n'.encode()).hexdigest()}, "rounds": 10})
+        organizer = self.planned_series(ladder=ladder)
+        with self.relay.lock:
+            self.relay.clone.fetch()
+        run, text, sidecar, files = self.relay.start("python", SEGMENT, {name: public_key(key) for name, key in self.keys.items()}, "a" * 40)
+        os.makedirs(os.path.join(self.tmp, "seed", run), exist_ok=True)
+        for path, content in {f"{run}/run.yaml": text, f"{run}/waldo-join.yaml": sidecar, **files}.items():
+            if sign_files or not path.endswith(".json"):
+                with open(os.path.join(self.tmp, "seed", path + ".sig"), "w") as file:
+                    file.write(sign(content, organizer, waldo_join.SERIES_NAMESPACE))
+            self.add_file(path, content)
+        self.relay.announce("python", run)
+        return run
+
+    def test_a_laddered_roll_re_derives_with_its_rungs_files_and_nothing_else(self):
+        run = self.laddered()
+        rounds = f"{run}/rounds/round-000"
+        with open(os.path.join(self.tmp, "seed", run, "run.yaml")) as file:
+            start = waldo_join.join_block(file.read()).get("base")
+        for number, gate in ((0, None), (1, {"after": "pretrain", "passed": True})):
+            self.signed(f"{rounds}{number}/claims/close-1.yaml", {"kind": "waldo-join-claim", "schema": 1, "run": SEGMENT, "round": number,
+                                                                  "slot": "close-1", "attempt": 1, "identity": "alice"}, "alice")
+            self.signed(f"{rounds}{number}/merges/alice.yaml", {"kind": "waldo-join-merge", "schema": 1, "run": SEGMENT, "round": number,
+                                                                "identity": "alice", "model": f"m{number}", "url": f"file:///s/m{number}",
+                                                                "model_sha256": f"{number}" * 64, "files": {"model.safetensors": f"{number}" * 64},
+                                                                "base_sha256": "0" * 64 if number else start.get("model_sha256") if isinstance(start, dict) else None,
+                                                                **({"gate": gate} if gate else {})}, "alice")
+        with unittest.mock.patch("builtins.print"):
+            self.relay.rolls()
+        following = f"runs/{waldo_join.next_name(SEGMENT)}"
+        self.assertEqual((self.relay.page("python")["run"], self.relay.page("python")["rung"]), (following, "r1"))
+        dave = self.joiner("dave", None)
+        clone = dave.clone(self.relay.page("python"))
+        dave.builds.descends = lambda old, new: True  # the same fake commit each segment
+        with unittest.mock.patch("builtins.print"):
+            self.assertIsNone(dave.rederive({"series": "python"}, clone, run), "the organizer signed the first segment and its files")
+            self.assertIsNone(dave.rederive({"series": "python"}, clone, following))
+            # The relay marks both ended once the series finishes: its ended.yaml is the relay's, not the segment's.
+            self.relay.finish("python")
+            self.relay.rolls()
+            subprocess.run(["git", "-C", str(clone), "fetch", "-q"], check=True)
+            self.assertIsNotNone(dave.show(clone, f"{following}/{waldo_join.ENDED}"))
+            dave.answers.saved["rederived"].clear()
+            self.assertIsNone(dave.rederive({"series": "python"}, clone, run), "the first segment, ended")
+            self.assertIsNone(dave.rederive({"series": "python"}, clone, following), "the rolled one, ended")
+            git(os.path.join(self.tmp, "seed"), "pull", "-q", "origin", "main")
+            for path, text in ((f"{following}/tokenizer.json", "{}\n"), (f"{following}/evaluate.py", "import os\n")):
+                self.add_file(path, text)
+                subprocess.run(["git", "-C", str(clone), "fetch", "-q"], check=True)
+                self.assertRegex(dave.rederive({"series": "python"}, clone, following) or "", "doesn't re-derive", path)
+                git(os.path.join(self.tmp, "seed"), "rm", "-q", path)
+                git(os.path.join(self.tmp, "seed"), "commit", "-q", "-m", "put back")
+                git(os.path.join(self.tmp, "seed"), "push", "-q", "origin", "main")
+
+    def test_the_organizers_first_segment_needs_its_files_signed_too(self):
+        run = self.laddered(sign_files=False)
+        dave = self.joiner("dave", None)
+        clone = dave.clone(self.relay.page("python"))
+        with unittest.mock.patch("builtins.print"):
+            self.assertRegex(dave.rederive({"series": "python"}, clone, run) or "", "organizer didn't sign it")
+
     def test_a_machine_without_a_disclosure_provider_stops_before_joining(self):
         self.relay.announce("python", f"runs/{RUN}")
         for identity, provider in (("carol", None), ("dave", False)):
@@ -267,6 +374,17 @@ class WaldoJoinTest(World):
             file.write("{}\n")
         root, _ = self.machine("erin", False)
         self.until(lambda: "provider details for model exports: waldo's example" in self.output(root), "waldo's example, not a question")
+
+    def test_a_machine_without_a_provider_isnt_asked_when_the_segment_names_one(self):
+        self.add_run(SEGMENT, self.keys, "  store: file:///var/tmp/waldo-join\n")
+        os.makedirs(os.path.join(self.tmp, "seed", "providers"))
+        self.add_file("providers/org.json", '{"kind": "waldo-disclosure-provider"}\n')
+        self.add_file(f"runs/{SEGMENT}/waldo-join.yaml", "provider: providers/org.json\n")
+        self.relay.announce("python", f"runs/{SEGMENT}")
+        root, process = self.machine("carol", None)
+        self.until(lambda: "send the organizer" in self.output(root) or process.poll() is not None, "carol to start")
+        self.assertIsNone(process.poll(), self.output(root))
+        self.assertNotIn("provider details", self.output(root), "the segment's provider is joined with, so nothing to ask")
 
     def test_a_segment_names_the_organizers_provider_details(self):
         self.add_run(SEGMENT, self.keys, "  store: file:///var/tmp/waldo-join\n")
@@ -289,7 +407,7 @@ class WaldoJoinTest(World):
         clone = alice.clone({"repo": self.runs})
         alice.waldo = [sys.executable, "-c", "print('Error: round 0 unit u0: the runs repo did not accept this submission'); raise SystemExit(1)"]
         with unittest.mock.patch("builtins.print") as printed:
-            self.assertEqual(alice.run_pass({"repo": self.runs, "relay": "http://127.0.0.1:1"}, clone, f"runs/{RUN}"), "round 0's u0 submission")
+            self.assertEqual(alice.run_pass({"repo": self.runs, "relay": "http://127.0.0.1:1"}, clone, f"runs/{RUN}"), "round 1's u0 submission")
         self.assertEqual(printed.call_count, 0, "no error on screen")
 
     def test_a_network_outage_is_one_line_then_back_online(self):
@@ -343,6 +461,16 @@ class WaldoJoinTest(World):
         self.assertIn(f"slept {start}-{end} (3h40m); carrying on", printed[0])
         self.assertIn("on battery power", printed[1])
 
+    def test_a_mac_stays_awake_on_ac_for_as_long_as_waldo_join_runs(self):
+        alice, started = self.joiner("alice", None), []
+        with unittest.mock.patch.dict(os.environ):
+            os.environ.pop("WALDO_JOIN_AWAKE", None)
+            for system in ("Darwin", "Darwin", "Linux"):  # the second as after a self-update, the same process
+                with unittest.mock.patch.object(waldo_join.platform, "system", lambda: system), \
+                        unittest.mock.patch.object(waldo_join.subprocess, "Popen", lambda command, **options: started.append(command)):
+                    alice.stay_awake()
+        self.assertEqual(started, [["caffeinate", "-s", "-w", str(os.getpid())]], "one caffeinate for the process")
+
     def test_waiting_for_others_names_the_oldest_unit_still_out(self):
         claim = lambda slot, identity, at, attempt=1: {"kind": "waldo-join-claim", "round": 1, "slot": slot, "attempt": attempt,
                                                        "identity": identity, "created_at": f"2026-12-06T{at}:00+00:00"}
@@ -377,6 +505,21 @@ class WaldoJoinTest(World):
         with unittest.mock.patch("builtins.print"):
             return waldo_join.Joiner(args)
 
+    # waldo reads the tokenizer file a run file names beside it, so the forecast's copy of the run has it too.
+    def test_the_preflight_forecast_has_the_files_beside_the_run_file(self):
+        alice = self.joiner("alice", None)
+        texts = {"runs/x/run.yaml": "architecture:\n  tokenizer: {artifact_path: tokenizer.json}\njoin:\n  name: x\n",
+                 "runs/x/tokenizer.json": '{"vocabulary": 1}\n'}
+        alice.show = lambda clone, path, at="origin/HEAD": texts.get(path)
+        alice.pinned, alice.sidecar = "waldo", lambda clone, run: None
+        alice.records = lambda clone, run, plan, at="origin/HEAD": ([], [])
+        seen = {}
+        alice.run_waldo = lambda *args, **options: seen.update(tokenizer=open(os.path.join(os.path.dirname(args[2]), "tokenizer.json")).read()) \
+            or subprocess.CompletedProcess([], 0, "", "")
+        with unittest.mock.patch("builtins.print"):
+            alice.prepare({"run": "runs/w", "next": {"run": "runs/x"}}, None)
+        self.assertEqual(seen, {"tokenizer": '{"vocabulary": 1}\n'})
+
     def test_records_and_the_base_write_only_in_a_package_directory(self):
         payload = b"echo pwned\n"
         digest = hashlib.sha256(payload).hexdigest()
@@ -409,6 +552,43 @@ class WaldoJoinTest(World):
         self.assertFalse(os.path.exists(outside))
         self.assertEqual([str(path.relative_to(store)) for path in sorted(waldo_join.Path(store).rglob("*")) if path.is_file()],
                          ["python-2/alice/pkg/model.safetensors"], "nothing outside python-2/alice/<dir>/, and no absolute file name")
+
+    # Join prunes what rounds before the last decided one left, so a pass fetches only what's still read: that
+    # round's packages and later ones'. Fetching the rest would put back what join pruned. Join reads rounds in order, so
+    # round 5's merge, ahead of rounds 2 to 4, moves nothing on.
+    def test_sync_fetches_nothing_from_before_the_last_decided_round(self):
+        self.add_run(SEGMENT, self.keys, "  closers: 1\n  store: file:///var/tmp/waldo-join\n")
+        self.relay.announce("python", f"runs/{SEGMENT}")
+        records, chain = [], None
+        for round_number, kind, name in ((0, "submission", "u0-r0"), (0, "merge", "m0"), (1, "merge", "m1"), (2, "submission", "u0-r2"),
+                                         (5, "merge", "m5")):
+            payload = name.encode()
+            digest = hashlib.sha256(payload).hexdigest()
+            incoming = self.relay.packages.incoming()
+            incoming.write(payload)
+            incoming.close()
+            self.relay.packages.put(digest, incoming.name)
+            rounds = f"runs/{SEGMENT}/rounds/round-{round_number:04d}"
+            package = {"run": SEGMENT, "round": round_number, "identity": "alice", "model": name, "model_sha256": digest,
+                       "url": f"file:///var/tmp/waldo-join/{SEGMENT}/alice/{name}", "files": {"model.safetensors": digest}}
+            if kind == "merge":
+                package["base_sha256"], chain = chain, digest
+                records.append((f"{rounds}/claims/close-1.yaml", {"kind": "waldo-join-claim", "schema": 1, "run": SEGMENT, "round": round_number,
+                                                                 "slot": "close-1", "attempt": 1, "identity": "alice"}))
+                records.append((f"{rounds}/merges/alice.yaml", {"kind": "waldo-join-merge", "schema": 1, **package}))
+            else:
+                records.append((f"{rounds}/submissions/u0-alice.yaml", {"kind": "waldo-join-submission", "schema": 1, "unit": "u0", **package}))
+        for path, record in records:
+            text = json.dumps(record) + "\n"
+            self.assertEqual(self.relay.submit(path, text, sign(text, self.keys["alice"]), ["alice <a@b>"])[0], 201, path)
+        with self.relay.lock:
+            self.relay.flush()
+        store = os.path.join(self.tmp, "bob-store")
+        bob = self.joiner("bob", store)
+        page = json.loads(waldo_join.get(f"{self.url}runs/python"))
+        clone = bob.clone(page)
+        bob.sync(page, clone, f"runs/{SEGMENT}", bob.plan(clone, f"runs/{SEGMENT}"), quiet=True)
+        self.assertEqual(sorted(path.parent.name for path in waldo_join.Path(store).rglob("model.safetensors")), ["m1", "m5", "u0-r2"])
 
     def test_sync_carries_on_when_the_package_host_is_out_of_reach(self):
         self.add_run(SEGMENT, self.keys, "  store: file:///var/tmp/waldo-join\n")
@@ -464,26 +644,151 @@ class WaldoJoinTest(World):
         self.assertIn("thermostat: 40C fan 0 rpm (cpu 30.0C, gpu 40.0C, gpu 6.0W, chip 9.0W), throttle 0.20 -> 0.21\n", log)
         self.assertIn("thermostat: 40C fan 0 rpm (cpu 30.0C, gpu 40.0C, gpu 6.0W, chip 9.0W), throttle 0.21 -> 0.22\n", log)
 
-    def test_the_status_line_shows_how_far_the_unit_has_trained(self):
+    # How far the unit is, and an ETA from the steps since it started or resumed over the time they took, in waldo's form.
+    def test_the_status_line_shows_how_far_the_unit_has_trained_and_when_it_ends(self):
         alice = self.joiner("alice", None)
-        alice.milestone("== Round 1 (posttrain), unit py-b: alice trains waldo-py-r0001-py-b-alice ==")
-        self.assertIsNone(alice.milestone("training/sft           running     step 229/442, loss 0.0149, 341 tokens/s, ETA 1h 32m"))
-        self.assertEqual(alice.doing, "training py-b 51%")
-        alice.display("closing the round")
-        alice.milestone("training/sft           running     step 12/40, loss 0.1, 300 tokens/s, ETA 5m")
+        lines, clock = [], [1000.0]
+        header = "== Round 1 (posttrain), unit py-b: alice trains waldo-py-r0001-py-b-alice =="
+        step = lambda at, done: (clock.__setitem__(0, at), alice.milestone(f"training/sft  running  step {done}/512, loss 0.1, 300 tokens/s, ETA 9m"))
+        with unittest.mock.patch.object(waldo_join.screen, "status", lambda symbol, action, fields, note=None: lines.append(fields)), \
+                unittest.mock.patch.object(waldo_join.time, "monotonic", lambda: clock[0]):
+            alice.milestone(header)
+            alice.reported = None
+            self.assertIsNone(step(1000.0, 400)[1])
+            alice.reported = None
+            step(1600.0, 430)
+            alice.reported = None
+            alice.milestone(header)  # a resume: its steps so far aren't this run's
+            alice.reported = None
+            step(1700.0, 430)
+            self.assertEqual(alice.doing, "training py-b")
+            alice.display("closing the round")
+            step(1800.0, 440)
+        along = [text for fields in lines for _, text, *_ in fields if "%" in text]
+        self.assertEqual(along, ["78%", "83% ETA 27m 20s", "83%"])
         self.assertEqual(alice.doing, "closing the round", "a step line moves only a unit's training")
+
+    def test_waldos_duration_form(self):
+        self.assertEqual([waldo_join.compact_duration(seconds) for seconds in (9, 125, 5520, 90061)], ["9s", "2m 5s", "1h 32m", "1d 1h"])
+
+    # Rounds as the user reads them: from 1, of the segment's schedule, join's Schedule (a bootstrap round when there's no base).
+    def test_a_round_is_counted_from_one_of_the_segments_total(self):
+        name, schedule = waldo_join.round_name, waldo_join.schedule
+        code_1 = schedule({"rounds": {"pretrain": 4}}, {}, [])
+        self.assertEqual([name(0, code_1), name(4, code_1), name(5, code_1), name(2, [])], ["round 1/5", "round 5/5", "round 6", "round 3"],
+                         "code-1: the bootstrap and 4")
+        based = {"rounds": {"pretrain": 4}, "base": {"model": "m"}, "closers": 1}
+        self.assertEqual([name(3, schedule(based, {"pretrain": 2}, [])), name(3, schedule(based, {"pretrain": 2}, []), gate=True),
+                          name(3, schedule(based, {"posttrain": 2}, []), gate=True)],
+                         ["round 4/4", "round 4/4 (+2 if the gate fails)", "round 4/4"], "no posttrain rounds, no gate")
+
+    # Join puts a failing gate's extra rounds right after its stage, before the next stage's.
+    def test_a_failing_gates_extra_rounds_come_before_the_next_stages(self):
+        def merge(round_number, passed):
+            return [{"kind": "waldo-join-claim", "round": round_number, "slot": "close-1", "attempt": 1, "identity": "a"},
+                    {"kind": "waldo-join-merge", "round": round_number, "identity": "a", "gate": {"after": "pretrain", "passed": passed}}]
+        block, gates = {"rounds": {"pretrain": 2, "posttrain": 2}, "base": {"model": "m"}, "closers": 1}, {"pretrain": 2}
+        names = lambda records: [waldo_join.round_name(number, waldo_join.schedule(block, gates, records), gate=True) for number in range(6)]
+        self.assertEqual(names([]), ["round 1/4", "round 2/4 (+2 if the gate fails)", "round 3/4", "round 4/4", "round 5", "round 6"])
+        self.assertEqual(names(merge(1, False) + merge(2, True)),
+                         ["round 1/5", "round 2/5", "round 3 (the gate's extra 1/2)", "round 4/5", "round 5/5", "round 6"])
+        self.assertEqual(names(merge(1, False) + merge(2, False) + merge(3, False))[:4],
+                         ["round 1/4", "round 2/4", "round 3 (the gate's extra 1/2)", "round 4 (the gate's extra 2/2)"], "its last extra failed: it ends")
+        alice, printed = self.joiner("alice", None), []
+        alice.sidecar = lambda clone, run: None
+        alice.schedules["x"], alice.merged["runs/x"] = (block, gates, []), set()  # watching x: no pass of its own read its records
+        with unittest.mock.patch("builtins.print", lambda *args, **options: printed.append(" ".join(map(str, args)))):
+            alice.merges(None, "runs/x", block, merge(1, False) + merge(2, True))
+        self.assertEqual([re.search(r"x (round .*) merged", line)[1] for line in printed], ["round 2/5", "round 3 (the gate's extra 1/2)"])
+
+    def test_the_status_line_counts_the_rounds_own_units_and_the_bootstrap_has_one(self):
+        alice = self.joiner("alice", None)
+        plan = {"units": {"go": ["golang/go"], "python": ["psf/requests"]}, "replicas": "2", "rounds": {"pretrain": 4}}
+        alice.schedules["code-1"] = (plan, {}, [])
+        trained = [{"kind": "waldo-join-submission", "round": 0}]
+        self.assertEqual(alice.progress("runs/code-1", plan, trained), "code-1 round 1/5: 1/2 trained", "without a base, round 0 trains all")
+        self.assertEqual(alice.progress("runs/code-1", plan, [{"kind": "waldo-join-merge", "round": 1}]), "code-1 round 2/5: 0/4 trained")
+        plan["base"] = {"url": "file:///merge"}
+        alice.schedules["code-2"] = (plan, {"pretrain": 2}, [])
+        self.assertEqual(alice.progress("runs/code-2", plan, [{"kind": "waldo-join-claim", "round": 3}]),
+                         "code-2 round 4/4 (+2 if the gate fails): 0/4 trained", "with a base, round 0 trains every unit")
+
+    # The heat in the thermostat's own band's color, so it says what the thermostat does next; "---" plain.
+    def test_the_heat_is_colored_by_the_thermostats_band(self):
+        colors = [waldo_join.heat_color((temperature, 0)) for temperature in (6.0, 30.0, 45.0, 52.0, 60.0)]
+        self.assertEqual(colors, [None, waldo_join.CYAN, waldo_join.GREEN, waldo_join.YELLOW, waldo_join.RED])
+        self.assertIsNone(waldo_join.heat_color(None))
+        screen, printed = waldo_join.Screen(), []
+        paint = lambda text, rgb: f"\033[38;2;{rgb[0]};{rgb[1]};{rgb[2]}m{text}\033[0m"
+        fields = [(1, "python"), (4, "throttle 0.03"), (3, "52C fan 0 rpm", waldo_join.YELLOW), (2, "saved")]
+        with unittest.mock.patch("builtins.print", lambda *args, **options: printed.append(" ".join(map(str, args)))):
+            screen.tty = screen.color = True
+            screen.status("▶", "training", fields)
+            screen.color = False
+            screen.status("▶", "training", fields)
+        self.assertTrue(printed[0].endswith(paint("python  throttle 0.03", waldo_join.GRAY) + "  " + paint("52C fan 0 rpm", waldo_join.YELLOW)
+                                            + "  " + paint("saved", waldo_join.GRAY)), printed[0])
+        self.assertNotIn("\033", printed[1])
+
+    def test_join_saying_what_it_pruned_is_shown(self):
+        alice = self.joiner("alice", None)
+        self.assertEqual(alice.milestone("pruned rounds 0-3 and code-1: 4.2 GB"), ("round", "pruned rounds 0-3 and code-1: 4.2 GB"))
+
+    # A segment its gate ends is done, not failed: a ladder rolls on from its last merge, as the rung plans.
+    def test_a_segment_its_gate_ends_reads_as_done(self):
+        alice = self.joiner("alice", None)
+        alice.schedules["code-1"] = ({"rounds": {"pretrain": 4}}, {}, [])
+        line = ("run code-1 stopped: round 4's gate after pretrain did not pass in its extra rounds; the last merge is "
+                "waldo-code-1-r0004-merge-be3cc33fb133 (2f1e0c3a9b7d), file:///var/tmp/waldo-join/code-1/bob/waldo-code-1-r0004-merge-be3cc33fb133")
+        alice.laddered = True
+        self.assertEqual(alice.milestone(line), ("done", "segment code-1 done after round 5/5, its gate after pretrain not met; "
+                                                         "the last merge is waldo-code-1-r0004-merge-be3cc33fb133 (2f1e0c3a9b7d)"))
+        alice.laddered = False
+        self.assertEqual(alice.milestone(line), ("round", "segment code-1 stopped after round 5/5, its gate after pretrain not met; "
+                                                          "the last merge is waldo-code-1-r0004-merge-be3cc33fb133 (2f1e0c3a9b7d)"),
+                         "without a ladder, nothing rolls on: the organizer decides")
+
+    # What, then where, then when: the unit, the segment's round, how far and the ETA; no time spent so far.
+    def test_the_status_lines_columns_line_up_and_saved_ends_a_line_only_after_a_save(self):
+        alice = self.joiner("alice", None)
+        plan = {"units": {"go": [], "python": [], "rust": [], "typescript": []}, "rounds": {"pretrain": 4}}
+        alice.schedules["code-1"] = (plan, {}, [])
+        alice.progress("runs/code-1", plan, [{"kind": "waldo-join-merge", "round": 1}])
+        alice.passing, alice.level, clock = time.monotonic() - 3840, 0.02, [1000.0]
+        alice.milestone("== Round 1 (pretrain), unit go: alice trains waldo-code-r0001-go-alice ==")
+        lines = []
+        with unittest.mock.patch.object(waldo_join.screen, "status", lambda symbol, action, fields, note=None:
+                                        lines.append("  ".join(text for _, text, *_ in fields if text))), \
+                unittest.mock.patch.object(waldo_join.time, "monotonic", lambda: clock[0]):
+            alice.reading, alice.reported = (6.0, 0), None
+            alice.milestone("training/pretrain      running     step 30/512, loss 3.1, 600 tokens/s, ETA 50m")
+            alice.milestone("training/pretrain      running     checkpoint step 64 persisted")
+            alice.reported, clock[0] = None, 1320.0
+            alice.milestone("training/pretrain      running     step 62/512, loss 2.9, 600 tokens/s, ETA 48m")
+            alice.reading, alice.reported, clock[0] = (47.0, 0), None, 1400.0
+            alice.milestone("training/pretrain      running     step 70/512, loss 2.8, 600 tokens/s, ETA 47m")
+        self.assertEqual(lines, ["go  code-1 round 2/5   5%  throttle 0.02  --- fan 0 rpm",
+                                 "go  code-1 round 2/5  12% ETA 1h 15m  throttle 0.02  --- fan 0 rpm  saved",
+                                 "go  code-1 round 2/5  13% ETA 1h 13m  throttle 0.02  47C fan 0 rpm"])
 
     def test_a_retry_says_it_resubmits_and_the_status_line_follows_the_round_and_saves(self):
         alice = self.joiner("alice", None)
-        alice.where, alice.passing = "live-6 round 0: 6/6 trained", 1.0
+        plan = {"units": {"py-a": [], "py-b": [], "py-c": [], "py-d": []}, "rounds": {"posttrain": 2}, "base": {"model": "m"}}
+        alice.schedules["live-6"] = (plan, {}, [])
+        alice.progress("runs/live-6", plan, [{"kind": "waldo-join-submission", "round": 0}] * 4)
+        alice.passing = 1.0
         header = "== Round 1 (posttrain), unit py-c: alice trains waldo-r0001-py-c-alice =="
-        self.assertEqual(alice.milestone(header), ("round", "round 1: claimed py-c for waldo-r0001-py-c-alice"))
-        self.assertEqual(alice.where, "live-6 round 1", "a round's count from before the pass is gone")
+        self.assertEqual(alice.milestone(header), ("round", "round 2/2: claimed py-c for waldo-r0001-py-c-alice"))
+        self.assertEqual(alice.position(), "live-6 round 2/2", "a round's count from before the pass is gone")
+        alice.progress("runs/live-6", plan, [{"kind": "waldo-join-submission", "round": 1}])
+        self.assertEqual(alice.position(), "live-6 round 2/2: 1/4 trained")
+        alice.milestone(header)
+        self.assertEqual(alice.position(), "live-6 round 2/2", "and the round's own: others finish while it trains, unseen")
         self.assertIsNone(alice.milestone("training/sft           running     checkpoint step 120 persisted"))
         alice.reported = None
         alice.display()
         with open(waldo_join.screen.log.path) as file:
-            self.assertIn("status: live-6 round 1 | training py-c | saved ", file.read())
+            self.assertRegex(file.read(), r"status: live-6 round 2/2 \| training py-c \| .* \| saved\n")
         self.assertEqual(alice.milestone("waldo-r0001-py-c-alice already trained"), ("round", "py-c is already trained; submitting it again"))
         self.assertEqual(alice.doing, "sending py-c")
 
@@ -727,8 +1032,11 @@ class WaldoJoinTest(World):
         rounds = f"{run}/rounds/round-0000"
         self.signed(f"{rounds}/claims/close-1.yaml", {"kind": "waldo-join-claim", "schema": 1, "run": "py-live-0009", "round": 0,
                                                        "slot": "close-1", "attempt": 1, "identity": "alice"}, "alice")
+        with open(os.path.join(seed, run, "run.yaml")) as file:
+            start = waldo_join.join_block(file.read()).get("base")
         merge = {"kind": "waldo-join-merge", "schema": 1, "run": "py-live-0009", "round": 0, "model": "merged",
                  "url": "file:///var/tmp/waldo-join/py-live-0009/alice/merged", "model_sha256": "b" * 64,
+                 "base_sha256": start.get("model_sha256") if isinstance(start, dict) else None,
                  "files": {"model.safetensors": "b" * 64, "config.json": "c" * 64}}
         self.signed(f"{rounds}/merges/alice.yaml", {**merge, "identity": "alice"}, "alice")
         self.signed(f"{rounds}/merges/bob.yaml", {**merge, "identity": "bob"}, "bob")
@@ -736,7 +1044,7 @@ class WaldoJoinTest(World):
         with self.assertRaisesRegex(ValueError, "isn't the merge round 0 decided"):
             self.relay.following("live", f"{rounds}/merges/bob.yaml", "a" * 40)
         path = f"{rounds}/merges/alice.yaml"
-        new, written, sidecar, was = self.relay.following("live", path, "a" * 40)
+        new, written, sidecar, was, _ = self.relay.following("live", path, "a" * 40)
         self.assertEqual((new, was), ("runs/py-live-0010", "4504189"))
         self.assertIn("  units:  # a unit each\n    u0:\n      [a/b,\n       c/d]\n  replicas: 2\n", written, "the rest as it was")
         self.assertTrue(written.startswith(f"# py-live-0010: written by relay.py next from {path}\n" + compose), "the old header dropped")
@@ -768,6 +1076,37 @@ class WaldoJoinTest(World):
         with self.assertRaises(yaml.YAMLError):
             yaml.load("join:\n  name: a\n  name: b\n", Loader=relay.Unique)
 
+    # A round's decision as join's MergeRecord.decision() reads it: the files closers pin (config, tokenizer, closure, round
+    # record, outer momentum, provenance) and the gate's stage are in it; losses, urls and release times aren't.
+    def test_a_decision_is_join_s_with_the_files_closers_pin(self):
+        files = {"model.safetensors": "a" * 64, "JOIN-ROUND.json": "b" * 64, "momentum.safetensors": "c" * 64, "provenance-1.json": "d" * 64}
+        merge = {"base_sha256": "e" * 64, "method": "diloco-nesterov-f32-v1", "model_sha256": "a" * 64, "files": files,
+                 "accepted": [{"unit": "u0", "identity": "alice", "model_sha256": "f" * 64}], "gate": {"after": "pretrain", "passed": True}}
+        same = [{**merge, "url": "file:///s/x/bob/m", "closed_at": "later", "evidence": [{"merged_loss": 2}]},
+                {**merge, "files": {**files, "README.md": "0" * 64}}]
+        other = [{**merge, "files": {**files, "momentum.safetensors": "0" * 64}}, {**merge, "files": {**files, "JOIN-ROUND.json": "0" * 64}},
+                 {**merge, "files": {**files, "provenance-1.json": "0" * 64}}, {**merge, "gate": {"after": "posttrain", "passed": True}}]
+        for record in same:
+            self.assertEqual(waldo_join.decision(record), waldo_join.decision(merge), record)
+        for record in other:
+            self.assertNotEqual(waldo_join.decision(record), waldo_join.decision(merge), record)
+
+    # As join's validMerge: a vote counts only if it's this run's and its base is the round before's decided merge (the
+    # plan's base, or none, for round 0).
+    def test_a_vote_counts_only_on_the_chain_from_the_round_before(self):
+        def round_of(number, base, run="seg"):
+            return [{"kind": "waldo-join-claim", "slot": "close-1", "attempt": 1, "round": number, "identity": "alice"},
+                    {"kind": "waldo-join-merge", "round": number, "identity": "alice", "run": run, "base_sha256": base,
+                     "model_sha256": str(number) * 64}]
+        plan = {"name": "seg", "closers": 1, "identities": {"alice": {"key": "k"}}}
+        chained = round_of(0, None) + round_of(1, "0" * 64)
+        self.assertEqual(waldo_join.last_decided(chained, plan), 1)
+        for records in (round_of(0, None) + round_of(1, "9" * 64), round_of(0, "9" * 64), round_of(0, None, "other")):
+            self.assertIsNone(waldo_join.decided(records, plan, records[-1]["round"]), records[-1])
+        based = {**plan, "base": {"model": "m", "model_sha256": "8" * 64}}
+        self.assertIsNone(waldo_join.decided(round_of(0, None), based, 0))
+        self.assertEqual(waldo_join.decided(round_of(0, "8" * 64), based, 0)["model_sha256"], "0" * 64)
+
     def test_only_the_decided_merge_is_shown_and_a_malformed_one_is_survived(self):
         alice = self.joiner("alice", None)
         alice.sidecar = lambda clone, run: {"waldo": None, "prompts": []}
@@ -779,13 +1118,44 @@ class WaldoJoinTest(World):
                 "evidence": [{"unit": "u\x1b]0;pwned\x07", "start_loss": 2.0, "replicas": 3}, "junk"]}
         printed = []
         with unittest.mock.patch("builtins.print", lambda *args, **options: printed.append(" ".join(map(str, args)))):
-            alice.merged = {"runs/x": set()}
+            alice.merged, alice.schedules["x"] = {"runs/x": set()}, (plan, {}, [])
             alice.merges(None, "runs/x", plan, [claim, forged])
             self.assertEqual(printed, [], "a merge by someone not holding a close slot decides nothing")
             alice.merges(None, "runs/x", plan, [claim, forged, real])
         self.assertEqual(len(printed), 1)
-        self.assertRegex(printed[0], r"x round 0 merged: 0 unit\(s\), 0 dropped$")
+        self.assertRegex(printed[0], r"x round 1/1 merged: 0 unit\(s\), 0 dropped$", "no base and no rounds: the bootstrap alone")
         self.assertNotIn("\x1b", "".join(printed))
+
+    # The merge's own held-out loss, as join scores it on each unit's records when the round closes; a record from
+    # before join did shows the accepted replicas' instead.
+    def test_the_merged_lines_loss_is_the_merges_own(self):
+        alice = self.joiner("alice", None)
+        alice.sidecar = lambda clone, run: None
+        replicas = [{"identity": "alice", "heldout_loss": 1.5}]
+        merge = {"accepted": [{"unit": "u0", "identity": "alice"}, {"unit": "u1", "identity": "alice"}],
+                 "evidence": [{"unit": "u0", "start_loss": 2.0, "merged_loss": 1.0, "replicas": replicas},
+                              {"unit": "u1", "start_loss": 2.0, "merged_loss": 1.4, "replicas": replicas}]}
+        printed = []
+        with unittest.mock.patch("builtins.print", lambda *args, **options: printed.append(" ".join(map(str, args)))):
+            alice.schedules["x"] = ({"rounds": {"pretrain": 4}, "base": {"model": "m"}}, {}, [])
+            alice.announce(None, "runs/x", 3, merge)
+        self.assertRegex(printed[0], r"x round 4/4 merged: 2 unit\(s\), 0 dropped; loss 2 -> 1.2 \(-40.0%\); yours u0 1.500, u1 1.500$")
+
+    # The losses aren't part of what closers agree on, so one closer's numbers aren't the round's: the line shows
+    # the median of the agreeing votes'.
+    def test_the_merged_lines_loss_is_the_agreeing_votes_median(self):
+        alice = self.joiner("alice", None)
+        alice.sidecar = lambda clone, run: None
+        plan = {"closers": "3", "identities": {"mallory": "k", "bob": "k", "carol": "k"}}
+        claims = [{"kind": "waldo-join-claim", "round": 0, "slot": f"close-{slot}", "attempt": 1, "identity": identity}
+                  for slot, identity in enumerate(("mallory", "bob", "carol"), 1)]
+        merge = lambda identity, start, end: {"kind": "waldo-join-merge", "round": 0, "identity": identity, "model_sha256": "a" * 64,
+                                              "evidence": [{"unit": "u0", "start_loss": start, "merged_loss": end}]}
+        printed = []
+        with unittest.mock.patch("builtins.print", lambda *args, **options: printed.append(" ".join(map(str, args)))):
+            alice.merged, alice.schedules["x"] = {"runs/x": set()}, (plan, {}, [])
+            alice.merges(None, "runs/x", plan, claims + [merge("mallory", 9.0, 0.01), merge("bob", 2.0, 1.9), merge("carol", 2.0, 1.8)])
+        self.assertRegex(printed[0], r"merged: 0 unit\(s\), 0 dropped; loss 2 -> 1.8 \(-10.0%\)$")
 
     def test_the_prompts_run_on_the_merge_as_this_machine_holds_it(self):
         alice = self.joiner("alice", None)
@@ -838,10 +1208,12 @@ class WaldoJoinTest(World):
                 waldo_join.Answers(args).ask()
 
 
-def merged(round_number, passed=None, identity="alice"):
+# Round round_number's decided merge in RuleTest.RUN (py-live-3, from base aa), each round from the one before.
+def merged(round_number, passed=None, identity="alice", run="py-live-3", base="aa"):
     gate = {} if passed is None else {"gate": {"passed": passed}}
     return [{"kind": "waldo-join-claim", "round": round_number, "slot": "close-1", "attempt": 1, "identity": identity},
-            {"kind": "waldo-join-merge", "round": round_number, "identity": identity, "model_sha256": f"{round_number}" * 64, **gate}]
+            {"kind": "waldo-join-merge", "run": run, "round": round_number, "identity": identity, "model_sha256": f"{round_number}" * 64,
+             "base_sha256": f"{round_number - 1}" * 64 if round_number else base, **gate}]
 
 
 # The rule the relay writes a segment by and every reader re-derives it with (ADR 0004).
@@ -857,6 +1229,14 @@ class RuleTest(unittest.TestCase):
                                                 "    - extra_rounds: 4\n      after: posttrain\n  units: {u: [a]}\n"), {"pretrain": 2, "posttrain": 4})
         self.assertEqual(waldo_join.gate_rounds("join:\n  gates: [{after: pretrain, extra_rounds: 3}]\n"), {"pretrain": 3})
         self.assertEqual(waldo_join.gate_rounds("other:\n  gates:\n  - after: pretrain\njoin:\n  name: a\n"), {})
+        # A block list of flow mappings, as py-hello-waldo wrote them, and a per-unit loss in either style.
+        self.assertEqual(waldo_join.gate_rounds("join:\n  name: a\n  gates:\n    - {after: pretrain, heldout_loss_at_most: 1.5, extra_rounds: 3}\n"
+                                                "    - {after: posttrain, evaluation: e.json, evaluator: [python3, e.py], extra_rounds: 4}\n"),
+                         {"pretrain": 3, "posttrain": 4})
+        self.assertEqual(waldo_join.gate_rounds("join:\n  name: a\n  gates:\n    - {after: pretrain, heldout_loss_at_most: {python: 1.5, go: 1.2}, extra_rounds: 2}\n"),
+                         {"pretrain": 2})
+        self.assertEqual(waldo_join.gate_rounds("join:\n  name: a\n  gates:\n    - after: pretrain\n      heldout_loss_at_most:\n        python: 1.5\n"
+                                                "        go: 1.2\n      extra_rounds: 2\n  units: {u: [a]}\n"), {"pretrain": 2})
 
     def test_a_segment_ends_on_its_last_round_with_a_gates_extra_rounds(self):
         end = lambda records: (lambda found: found and found[0])(waldo_join.segment_end(self.RUN, records))
@@ -866,7 +1246,8 @@ class RuleTest(unittest.TestCase):
         self.assertEqual(waldo_join.segment_end(self.RUN, merged(0) + merged(1) + merged(2, passed=False) + merged(3, passed=False))[::2],
                          (3, True), "the extra round failed too: the run stops there")
         unbased = "join:\n  name: a\n  rounds: {pretrain: 2}\n  closers: 1\n"
-        self.assertEqual(waldo_join.segment_end(unbased, merged(0) + merged(1) + merged(2))[0], 2, "a bootstrap round first")
+        self.assertEqual(waldo_join.segment_end(unbased, merged(0, run="a", base=None) + merged(1, run="a") + merged(2, run="a"))[0], 2,
+                         "a bootstrap round first")
 
     def test_the_next_run_file_is_renamed_rebased_and_lists_its_identities(self):
         base = {"model": "true", "url": "file:///s/new", "model_sha256": "1e5" * 21 + "0", "files": {"model.safetensors": "b" * 64}}

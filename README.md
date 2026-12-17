@@ -31,7 +31,8 @@ if the series has no plan or turns it down, prints a key line to send the organi
 ([docs/MODEL-EXPORTS.md](https://github.com/openwaldo/waldo/blob/main/docs/MODEL-EXPORTS.md)) are
 the organizer's, named by each segment; until one does, waldo's example. It builds its own waldo, installs MLX, routes its pushes
 through the relay for its own process only, and updates itself from this repository's main between
-passes. Its log, `~/.waldo/join/logs/<identity>.log`, holds every line with a time and a source, for
+passes. On AC power it keeps the Mac awake for as long as it runs (`caffeinate -s`), so no
+`caffeinate` in front of it. Its log, `~/.waldo/join/logs/<identity>.log`, holds every line with a time and a source, for
 you or an agent to follow. `WALDO=<path>` runs your own waldo build instead.
 
 ## Run the relay
@@ -41,21 +42,47 @@ you or an agent to follow. `WALDO=<path>` runs your own waldo build instead.
 ./relay.py --url /path/to/runs.git                  # no App: commits by pushing, as the tests do
 ./relay.py announce <series> runs/<run>             # organizer: a series' next segment, then finish <series> ends the one before
 ./relay.py next <series> --from <merge record>      # organizer: writes the next segment from a merge, for review
+./relay.py start <series>                           # organizer: a laddered series' first segment, from its first rung
+./relay.py branch <series> --from <merge record> --name <run> [--merge <step>]  # organizer: an experiment's arm
 ./client.py send                                    # signs a stand-in submission as alice and posts it
 ./client.py check <clone of the runs repo>          # re-verifies every round's records
 make test                                           # races, batches and rebases against a local bare repo
 ```
 
+Everything the relay prints goes to `<state>/relay.log` too (`~/.waldo/relay/state/relay.log`), each
+line with a time, rotated at 10 MB.
+
 `relay.py next` writes `runs/<run>/run.yaml`, the last segment's renamed with `base:` from a merge
 the round decided, and `runs/<run>/waldo-join.yaml`: the waldo commit everyone in the segment runs (main's head
-when it's written) and the prompts waldo-join answers with each round's merge. It carries over the
+when it's written) and the prompts waldo-join answers with each round's merge. It copies the
+tokenizer file the run file names beside it (`artifact_path`), as a rolled segment does, and carries over the
 last segment's `mode: raw` (answer the prompts as raw continuations, not chat) and `provider:` (a
 provider details file in the runs repo, by its path there). The organizer reviews them, adds
-newcomers' keys, commits, pushes and announces. Size a segment's units so each round is real
+newcomers' keys, commits, pushes and announces.
+
+`relay.py branch` writes an experiment's arm the same way, from the last decided merge of any
+segment, a laddered series' too, into another series (not a laddered one), under the name given.
+`--merge '{method: diloco-nesterov-f32-v1, momentum: 0.9, learning_rate: 0.7}'` sets join's merge
+step (add `across_segments: true` to carry the base's momentum into the arm's first round, to
+continue a DiLoCo arm); without it the arm takes the plain mean, or keeps the step its segment had. `--rounds '{pretrain:
+8, tokens_per_round: 5570560}'` sets its pretraining rounds over the segment's (here half-length rounds,
+170 steps each, twice as many). Arms branched from
+one merge start from one model and differ only in how they merge. Announce them into one series and
+they run one after another. Once a segment's rounds begin, its run file and
+the files beside it stay as they are (its `waldo-join.yaml` may change): join would take an edit as
+a new run from round 0, so the relay takes no more of its records and won't roll it, and
+waldo-join won't join it; start a new segment instead. Once every series a segment is in has
+finished it, the relay writes `ended.yaml` beside its run file, and join prunes all of it but the
+merge the next one starts from. Size a segment's units so each round is real
 compute, hours rather than minutes: the relay syncs every minute either way, and a long inner loop
-between merges is what moves a model, with the gates keeping it on course. Set each stage's
-`checkpoint_every` to about 15 minutes of steps, so a stop loses little; waldo-join shows the
-last save's time.
+between merges is what moves a model, with the gates keeping it on course. waldo-join has waldo
+save at least every 15 minutes (`training.checkpoint-minutes`), however slowly the steps come, so
+a stop loses little; a status line ends with "saved" after each save. While a unit trains, its status
+line reads what, where, then when: `training python code-2 round 4/4  41% ETA 1h 32m`, rounds
+counted from 1 of the segment's total, and the ETA from the steps since the unit started or resumed
+over the time they took. The heat beside it takes the thermostat's color for what it does next:
+cyan below 38C (the throttle climbs fast), green to 50C (slowly), yellow to 55C (it steps down),
+red past 55C or with a fan (it halves).
 
 A series can roll itself instead ([ADR 0004](docs/adr/0004-segments-roll-themselves.md)). The
 organizer pushes `series/<series>.yaml`, JSON signed with their own key
@@ -72,8 +99,31 @@ early, once it has run `early` rounds. `admit` can list keys instead, `paused: t
 `drop` leaves identities out; raise `version` with each change. A rolled segment's first line names
 the merge it came from, and every waldo-join re-derives it before joining, so it can't be edited, and
 says who it adds: `carol joined py-hello-live-8`. A segment the organizer writes, the first or by
-`relay.py next` with the plan paused, they sign too:
-`ssh-keygen -Y sign -f <key> -n waldo-join-series runs/<run>/run.yaml runs/<run>/waldo-join.yaml`.
+`relay.py next` with the plan paused (never in a laddered series, which the relay rolls), they sign
+too, every file in it: `ssh-keygen -Y sign -f <key> -n waldo-join-series runs/<run>/run.yaml
+runs/<run>/waldo-join.yaml`, and any other.
+
+A series can climb a ladder ([ADR 0006](docs/adr/0006-a-series-climbs-a-ladder.md)). The plan's
+`ladder` lists rungs, each a template run file under `series/<series>/<rung>/` (no name, base or
+identities, and a gate after a stage it has rounds for), the files a segment needs beside it, both
+pinned by sha256, and a budget of decided rounds:
+
+```
+"ladder": [{"rung": "base-20m", "template": {"path": "series/code/base-20m/run.yaml", "sha256": "..."},
+            "files": {"tokenizer.json": "..."}, "rounds": 200}]
+```
+
+`relay.py start <series>` writes the first segment from the first rung, with the identities whose
+join requests are in (and any `--identity name=key.pub`); the organizer signs every file in it.
+From there the relay rolls by the gate: passed, the next rung from the passing merge; not passed, or
+ended early, the same rung again, its rounds added to `spent:` in `waldo-join.yaml`; its budget spent,
+it waits for a new plan version; the last rung passed, the series is done. Readers re-derive each
+roll, its rung's files included, and join nothing else beside it.
+
+The code series' plan and its first rung are staged here, laid out as in the runs repo:
+`series/code.yaml` and `series/code/base-20m/`. `make rung0` writes that rung's units and file
+filter from code/permissive's manifest (`INDEX=` the waldo-index checkout); `make pin PLAN=<runs
+repo>/series/code.yaml` pins a plan's rungs to their files before it's signed.
 
 `waldo-join` reaches the relay through `git-remote-relay`, beside it
 ([ADR 0002](docs/adr/0002-reach-the-relay-through-a-git-remote-helper.md)). The relay keeps its

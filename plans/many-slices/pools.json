@@ -1,0 +1,681 @@
+{
+ "from": "slices.py pools: code/permissive's repos by language, each repo's kept tokens; the run file's mixed units",
+ "pools": {
+  "mixed": {
+   "units": {
+    "mix-1": {
+     "repos": [
+      "aaif-goose/goose",
+      "apache/echarts",
+      "appwrite/appwrite",
+      "astral-sh/uv",
+      "bevyengine/bevy",
+      "coder/code-server",
+      "deepseek-ai/DeepSeek-V3",
+      "exo-explore/exo",
+      "highlightjs/highlight.js",
+      "hiyouga/LlamaFactory",
+      "hoppscotch/hoppscotch",
+      "jingyaogong/minimind",
+      "kubernetes/kubernetes",
+      "louislam/uptime-kuma",
+      "mozilla/pdf.js",
+      "prisma/prisma",
+      "puppeteer/puppeteer",
+      "ray-project/ray",
+      "unslothai/unsloth"
+     ],
+     "reuse": true
+    },
+    "mix-2": {
+     "repos": [
+      "angular/angular",
+      "anuraghazra/github-readme-stats",
+      "AykutSarac/jsoncrack.com",
+      "browser-use/browser-use",
+      "cline/cline",
+      "D4Vinci/Scrapling",
+      "excalidraw/excalidraw",
+      "expo/create-react-native-app",
+      "FuelLabs/sway",
+      "getredash/redash",
+      "golang/go",
+      "httpie/cli",
+      "jupyterlab/jupyterlab",
+      "langflow-ai/langflow",
+      "nestjs/nest",
+      "nvbn/thefuck",
+      "OpenHands/OpenHands",
+      "openinterpreter/openinterpreter",
+      "PaddlePaddle/PaddleOCR",
+      "pandas-dev/pandas",
+      "PanJiaChen/vue-element-admin",
+      "sharkdp/fd",
+      "tailwindlabs/tailwindcss"
+     ],
+     "reuse": true
+    },
+    "mix-3": {
+     "repos": [
+      "abi/screenshot-to-code",
+      "apache/superset",
+      "axios/axios",
+      "caddyserver/caddy",
+      "denoland/deno",
+      "fatedier/frp",
+      "freeCodeCamp/freeCodeCamp",
+      "FuelLabs/fuels-rs",
+      "grpc-ecosystem/grpc-gateway",
+      "joewalnes/websocketd",
+      "kataras/iris",
+      "langchain-ai/langchain",
+      "mem0ai/mem0",
+      "mermaid-js/mermaid",
+      "milvus-io/milvus",
+      "node-inspector/node-inspector",
+      "psf/requests",
+      "shadcn-ui/ui",
+      "slab/quill",
+      "streamlit/streamlit",
+      "TauricResearch/TradingAgents",
+      "typicode/json-server",
+      "typst/typst",
+      "vitejs/vite",
+      "webrtc/samples"
+     ],
+     "reuse": true
+    },
+    "mix-4": {
+     "repos": [
+      "alacritty/alacritty",
+      "ant-design/ant-design",
+      "copy/v86",
+      "FiloSottile/mkcert",
+      "gin-gonic/gin",
+      "google/zx",
+      "home-assistant/core",
+      "juspay/hyperswitch",
+      "Leaflet/Leaflet",
+      "lit/lit",
+      "microsoft/playwright",
+      "moby/moby",
+      "mui/material-ui",
+      "prometheus/prometheus",
+      "redis/go-redis",
+      "restic/restic",
+      "sharkdp/bat",
+      "spf13/cobra",
+      "tauri-apps/tauri",
+      "trekhleb/javascript-algorithms",
+      "vuejs/vue"
+     ],
+     "reuse": true
+    },
+    "mix-5": {
+     "repos": [
+      "apache/airflow",
+      "django/django",
+      "etcd-io/etcd",
+      "gopherjs/gopherjs",
+      "gorilla/mux",
+      "harry0703/MoneyPrinterTurbo",
+      "microsoft/vscode",
+      "ollama/ollama",
+      "pallets/flask",
+      "PuerkitoBio/goquery",
+      "qax-os/excelize",
+      "scrapy/scrapy",
+      "tailscale/tailscale",
+      "TheAlgorithms/Python",
+      "unclecode/crawl4ai",
+      "unionlabs/union",
+      "weaviate/weaviate",
+      "xai-org/grok-1"
+     ],
+     "reuse": true
+    },
+    "mix-6": {
+     "repos": [
+      "3b1b/manim",
+      "Aider-AI/aider",
+      "bokeh/bokeh",
+      "ChatGPTNextWeb/NextChat",
+      "compiler-explorer/compiler-explorer",
+      "Eugeny/tabby",
+      "fastapi/fastapi",
+      "FiloSottile/age",
+      "fyne-io/fyne",
+      "gohugoio/hugo",
+      "infiniflow/ragflow",
+      "jesseduffield/lazygit",
+      "jgraph/drawio-desktop",
+      "juanfont/headscale",
+      "junegunn/fzf",
+      "microsoft/markitdown",
+      "motdotla/dotenv",
+      "mrdoob/three.js",
+      "openai/whisper",
+      "react/create-react-app",
+      "react/react",
+      "rust-lang/rust",
+      "shelljs/shelljs",
+      "sveltejs/svelte",
+      "vllm-project/vllm",
+      "xinntao/Real-ESRGAN"
+     ],
+     "reuse": true
+    },
+    "mix-1b": {
+     "repos": [
+      "aaif-goose/goose",
+      "apache/echarts",
+      "appwrite/appwrite",
+      "astral-sh/uv",
+      "bevyengine/bevy",
+      "coder/code-server",
+      "deepseek-ai/DeepSeek-V3",
+      "exo-explore/exo",
+      "highlightjs/highlight.js",
+      "hiyouga/LlamaFactory",
+      "hoppscotch/hoppscotch",
+      "jingyaogong/minimind",
+      "kubernetes/kubernetes",
+      "louislam/uptime-kuma",
+      "mozilla/pdf.js",
+      "prisma/prisma",
+      "puppeteer/puppeteer",
+      "ray-project/ray",
+      "unslothai/unsloth"
+     ],
+     "reuse": false
+    },
+    "mix-2b": {
+     "repos": [
+      "angular/angular",
+      "anuraghazra/github-readme-stats",
+      "AykutSarac/jsoncrack.com",
+      "browser-use/browser-use",
+      "cline/cline",
+      "D4Vinci/Scrapling",
+      "excalidraw/excalidraw",
+      "expo/create-react-native-app",
+      "FuelLabs/sway",
+      "getredash/redash",
+      "golang/go",
+      "httpie/cli",
+      "jupyterlab/jupyterlab",
+      "langflow-ai/langflow",
+      "nestjs/nest",
+      "nvbn/thefuck",
+      "OpenHands/OpenHands",
+      "openinterpreter/openinterpreter",
+      "PaddlePaddle/PaddleOCR",
+      "pandas-dev/pandas",
+      "PanJiaChen/vue-element-admin",
+      "sharkdp/fd",
+      "tailwindlabs/tailwindcss"
+     ],
+     "reuse": false
+    },
+    "mix-3b": {
+     "repos": [
+      "abi/screenshot-to-code",
+      "apache/superset",
+      "axios/axios",
+      "caddyserver/caddy",
+      "denoland/deno",
+      "fatedier/frp",
+      "freeCodeCamp/freeCodeCamp",
+      "FuelLabs/fuels-rs",
+      "grpc-ecosystem/grpc-gateway",
+      "joewalnes/websocketd",
+      "kataras/iris",
+      "langchain-ai/langchain",
+      "mem0ai/mem0",
+      "mermaid-js/mermaid",
+      "milvus-io/milvus",
+      "node-inspector/node-inspector",
+      "psf/requests",
+      "shadcn-ui/ui",
+      "slab/quill",
+      "streamlit/streamlit",
+      "TauricResearch/TradingAgents",
+      "typicode/json-server",
+      "typst/typst",
+      "vitejs/vite",
+      "webrtc/samples"
+     ],
+     "reuse": false
+    },
+    "mix-4b": {
+     "repos": [
+      "alacritty/alacritty",
+      "ant-design/ant-design",
+      "copy/v86",
+      "FiloSottile/mkcert",
+      "gin-gonic/gin",
+      "google/zx",
+      "home-assistant/core",
+      "juspay/hyperswitch",
+      "Leaflet/Leaflet",
+      "lit/lit",
+      "microsoft/playwright",
+      "moby/moby",
+      "mui/material-ui",
+      "prometheus/prometheus",
+      "redis/go-redis",
+      "restic/restic",
+      "sharkdp/bat",
+      "spf13/cobra",
+      "tauri-apps/tauri",
+      "trekhleb/javascript-algorithms",
+      "vuejs/vue"
+     ],
+     "reuse": false
+    },
+    "mix-5b": {
+     "repos": [
+      "apache/airflow",
+      "django/django",
+      "etcd-io/etcd",
+      "gopherjs/gopherjs",
+      "gorilla/mux",
+      "harry0703/MoneyPrinterTurbo",
+      "microsoft/vscode",
+      "ollama/ollama",
+      "pallets/flask",
+      "PuerkitoBio/goquery",
+      "qax-os/excelize",
+      "scrapy/scrapy",
+      "tailscale/tailscale",
+      "TheAlgorithms/Python",
+      "unclecode/crawl4ai",
+      "unionlabs/union",
+      "weaviate/weaviate",
+      "xai-org/grok-1"
+     ],
+     "reuse": false
+    },
+    "mix-6b": {
+     "repos": [
+      "3b1b/manim",
+      "Aider-AI/aider",
+      "bokeh/bokeh",
+      "ChatGPTNextWeb/NextChat",
+      "compiler-explorer/compiler-explorer",
+      "Eugeny/tabby",
+      "fastapi/fastapi",
+      "FiloSottile/age",
+      "fyne-io/fyne",
+      "gohugoio/hugo",
+      "infiniflow/ragflow",
+      "jesseduffield/lazygit",
+      "jgraph/drawio-desktop",
+      "juanfont/headscale",
+      "junegunn/fzf",
+      "microsoft/markitdown",
+      "motdotla/dotenv",
+      "mrdoob/three.js",
+      "openai/whisper",
+      "react/create-react-app",
+      "react/react",
+      "rust-lang/rust",
+      "shelljs/shelljs",
+      "sveltejs/svelte",
+      "vllm-project/vllm",
+      "xinntao/Real-ESRGAN"
+     ],
+     "reuse": false
+    }
+   },
+   "subsets": {
+    "4": [
+     [
+      "mix-1",
+      "mix-2",
+      "mix-3",
+      "mix-4"
+     ],
+     [
+      "mix-5",
+      "mix-6",
+      "mix-1b",
+      "mix-2b"
+     ],
+     [
+      "mix-3b",
+      "mix-4b",
+      "mix-5b",
+      "mix-6b"
+     ]
+    ],
+    "8": [
+     [
+      "mix-1",
+      "mix-2",
+      "mix-3",
+      "mix-4",
+      "mix-5",
+      "mix-6",
+      "mix-1b",
+      "mix-2b"
+     ],
+     [
+      "mix-1",
+      "mix-2",
+      "mix-3",
+      "mix-4",
+      "mix-3b",
+      "mix-4b",
+      "mix-5b",
+      "mix-6b"
+     ],
+     [
+      "mix-5",
+      "mix-6",
+      "mix-1b",
+      "mix-2b",
+      "mix-3b",
+      "mix-4b",
+      "mix-5b",
+      "mix-6b"
+     ]
+    ],
+    "12": [
+     [
+      "mix-1",
+      "mix-2",
+      "mix-3",
+      "mix-4",
+      "mix-5",
+      "mix-6",
+      "mix-1b",
+      "mix-2b",
+      "mix-3b",
+      "mix-4b",
+      "mix-5b",
+      "mix-6b"
+     ]
+    ]
+   }
+  },
+  "language": {
+   "units": {
+    "go-1": {
+     "repos": [
+      "etcd-io/etcd",
+      "fatedier/frp",
+      "fyne-io/fyne",
+      "gin-gonic/gin",
+      "joewalnes/websocketd",
+      "kubernetes/kubernetes",
+      "qax-os/excelize"
+     ],
+     "tokens": 62791102,
+     "largest": 0.9
+    },
+    "go-2": {
+     "repos": [
+      "caddyserver/caddy",
+      "gohugoio/hugo",
+      "golang/go",
+      "gorilla/mux",
+      "infiniflow/ragflow",
+      "prometheus/prometheus",
+      "PuerkitoBio/goquery",
+      "redis/go-redis",
+      "restic/restic",
+      "spf13/cobra",
+      "tailscale/tailscale"
+     ],
+     "tokens": 62802213,
+     "largest": 0.58
+    },
+    "go-3": {
+     "repos": [
+      "FiloSottile/age",
+      "FiloSottile/mkcert",
+      "gopherjs/gopherjs",
+      "grpc-ecosystem/grpc-gateway",
+      "jesseduffield/lazygit",
+      "juanfont/headscale",
+      "junegunn/fzf",
+      "kataras/iris",
+      "milvus-io/milvus",
+      "moby/moby",
+      "ollama/ollama",
+      "weaviate/weaviate"
+     ],
+     "tokens": 62769462,
+     "largest": 0.29
+    },
+    "python-1": {
+     "repos": [
+      "3b1b/manim",
+      "Aider-AI/aider",
+      "django/django",
+      "home-assistant/core",
+      "microsoft/markitdown",
+      "nvbn/thefuck",
+      "openai/whisper",
+      "ray-project/ray",
+      "scrapy/scrapy",
+      "TauricResearch/TradingAgents",
+      "unclecode/crawl4ai"
+     ],
+     "tokens": 47767385,
+     "largest": 0.54
+    },
+    "python-2": {
+     "repos": [
+      "abi/screenshot-to-code",
+      "D4Vinci/Scrapling",
+      "exo-explore/exo",
+      "httpie/cli",
+      "langflow-ai/langflow",
+      "mem0ai/mem0",
+      "PaddlePaddle/PaddleOCR",
+      "pallets/flask",
+      "pandas-dev/pandas",
+      "streamlit/streamlit",
+      "TheAlgorithms/Python",
+      "vllm-project/vllm",
+      "xinntao/Real-ESRGAN"
+     ],
+     "tokens": 47753047,
+     "largest": 0.34
+    },
+    "python-3": {
+     "repos": [
+      "apache/airflow",
+      "apache/superset",
+      "browser-use/browser-use",
+      "deepseek-ai/DeepSeek-V3",
+      "fastapi/fastapi",
+      "getredash/redash",
+      "harry0703/MoneyPrinterTurbo",
+      "hiyouga/LlamaFactory",
+      "jingyaogong/minimind",
+      "langchain-ai/langchain",
+      "psf/requests",
+      "unslothai/unsloth",
+      "xai-org/grok-1"
+     ],
+     "tokens": 47764101,
+     "largest": 0.3
+    },
+    "rust-1": {
+     "repos": [
+      "rust-lang/rust"
+     ],
+     "tokens": 43926572,
+     "largest": 1.0
+    },
+    "rust-2": {
+     "repos": [
+      "alacritty/alacritty",
+      "astral-sh/uv",
+      "FuelLabs/fuels-rs",
+      "FuelLabs/sway",
+      "openinterpreter/openinterpreter",
+      "sharkdp/bat",
+      "tauri-apps/tauri",
+      "unionlabs/union"
+     ],
+     "tokens": 35012917,
+     "largest": 0.38
+    },
+    "rust-3": {
+     "repos": [
+      "aaif-goose/goose",
+      "bevyengine/bevy",
+      "denoland/deno",
+      "juspay/hyperswitch",
+      "sharkdp/fd",
+      "typst/typst"
+     ],
+     "tokens": 35100634,
+     "largest": 0.34
+    },
+    "typescript-1": {
+     "repos": [
+      "appwrite/appwrite",
+      "axios/axios",
+      "bokeh/bokeh",
+      "ChatGPTNextWeb/NextChat",
+      "excalidraw/excalidraw",
+      "expo/create-react-native-app",
+      "google/zx",
+      "Leaflet/Leaflet",
+      "mermaid-js/mermaid",
+      "microsoft/playwright",
+      "microsoft/vscode",
+      "nestjs/nest",
+      "puppeteer/puppeteer",
+      "react/create-react-app",
+      "shelljs/shelljs"
+     ],
+     "tokens": 58566809,
+     "largest": 0.65
+    },
+    "typescript-2": {
+     "repos": [
+      "AykutSarac/jsoncrack.com",
+      "cline/cline",
+      "freeCodeCamp/freeCodeCamp",
+      "highlightjs/highlight.js",
+      "hoppscotch/hoppscotch",
+      "jupyterlab/jupyterlab",
+      "lit/lit",
+      "motdotla/dotenv",
+      "mozilla/pdf.js",
+      "mrdoob/three.js",
+      "node-inspector/node-inspector",
+      "prisma/prisma",
+      "slab/quill",
+      "tailwindlabs/tailwindcss",
+      "trekhleb/javascript-algorithms",
+      "vuejs/vue",
+      "webrtc/samples"
+     ],
+     "tokens": 58572646,
+     "largest": 0.29
+    },
+    "typescript-3": {
+     "repos": [
+      "angular/angular",
+      "ant-design/ant-design",
+      "anuraghazra/github-readme-stats",
+      "apache/echarts",
+      "coder/code-server",
+      "compiler-explorer/compiler-explorer",
+      "copy/v86",
+      "Eugeny/tabby",
+      "jgraph/drawio-desktop",
+      "louislam/uptime-kuma",
+      "mui/material-ui",
+      "OpenHands/OpenHands",
+      "PanJiaChen/vue-element-admin",
+      "react/react",
+      "shadcn-ui/ui",
+      "sveltejs/svelte",
+      "typicode/json-server",
+      "vitejs/vite"
+     ],
+     "tokens": 58568766,
+     "largest": 0.2
+    }
+   },
+   "subsets": {
+    "4": [
+     [
+      "go-1",
+      "python-2",
+      "rust-3",
+      "typescript-1"
+     ],
+     [
+      "go-2",
+      "python-3",
+      "rust-1",
+      "typescript-2"
+     ],
+     [
+      "go-3",
+      "python-1",
+      "rust-2",
+      "typescript-3"
+     ]
+    ],
+    "8": [
+     [
+      "go-1",
+      "python-2",
+      "rust-3",
+      "typescript-1",
+      "go-2",
+      "python-3",
+      "rust-1",
+      "typescript-2"
+     ],
+     [
+      "go-1",
+      "python-2",
+      "rust-3",
+      "typescript-1",
+      "go-3",
+      "python-1",
+      "rust-2",
+      "typescript-3"
+     ],
+     [
+      "go-2",
+      "python-3",
+      "rust-1",
+      "typescript-2",
+      "go-3",
+      "python-1",
+      "rust-2",
+      "typescript-3"
+     ]
+    ],
+    "12": [
+     [
+      "go-1",
+      "python-2",
+      "rust-3",
+      "typescript-1",
+      "go-2",
+      "python-3",
+      "rust-1",
+      "typescript-2",
+      "go-3",
+      "python-1",
+      "rust-2",
+      "typescript-3"
+     ]
+    ]
+   }
+  }
+ }
+}

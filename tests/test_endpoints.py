@@ -1,14 +1,17 @@
 import base64
 import hashlib
+import io
 import json
 import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 import unittest.mock
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 from test_relay import ROOT, RUN, Quiet, World, claim, relay, setUpModule, sign, submission  # noqa: F401 (setUpModule runs here too)
 
@@ -38,7 +41,7 @@ class EndpointTest(World):
         self.assertEqual(self.page("python"), 404)
         self.relay.announce("python", f"runs/{RUN}")
         expected = {"series": "python", "repo": self.runs, "relay": self.url.rstrip("/"), "packages": f"{self.url}packages",
-                    "run": f"runs/{RUN}", "state": "open", "next": None, "ends_after": None, "requests": f"{self.url}requests", "protocol": 1}
+                    "run": f"runs/{RUN}", "state": "open", "next": None, "ends_after": None, "requests": f"{self.url}requests", "protocol": 2, "rung": None, "spent": None}
         self.assertEqual(self.page("python"), expected)
         path, text = claim("alice")
         self.submit(path, text, sign(text, self.keys["alice"]))
@@ -66,6 +69,51 @@ class EndpointTest(World):
         self.assertEqual(announced.returncode, 0, announced.stderr)
         self.assertEqual(json.loads(announced.stdout)["run"], f"runs/{RUN}")
         self.assertEqual(self.page("python")["state"], "open", "the serving relay sees it")
+
+    # Every line the relay prints goes to <state>/relay.log too, with a time, rotated as waldo-join's log is.
+    def test_what_the_relay_prints_goes_to_its_log_too(self):
+        state = os.path.dirname(self.relay.clone.directory)
+        refused = subprocess.run([sys.executable, os.path.join(ROOT, "relay.py"), "--url", self.runs, "--state", state,
+                                  "announce", "python", "runs/nope"], capture_output=True, text=True)
+        self.assertEqual(refused.stderr, "relay: no runs/nope/run.yaml in the runs repo\n")
+        with open(os.path.join(state, "relay.log")) as file:
+            self.assertRegex(file.read(), r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d relay: no runs/nope/run.yaml in the runs repo\n$",
+                             "once relay:, not relay: relay:")
+
+    # print() is two writes, the text and then "\n"; a handler thread's line landing between them stays its own.
+    def test_lines_from_two_threads_stay_two_log_lines(self):
+        path = os.path.join(self.tmp, "tee.log")
+        tee, halfway = relay.Tee(io.StringIO(), relay.waldo_join().Log(Path(path))), threading.Event()
+
+        def handler():
+            halfway.wait()
+            tee.write('"POST /records HTTP/1.1" 201 -\n')
+        thread = threading.Thread(target=handler)
+        thread.start()
+        tee.write("live: pruned 2 package file(s), 2.0 kB")
+        halfway.set()
+        thread.join()
+        tee.write("\n")
+        with open(path) as file:
+            lines = [line.split(" ", 1)[1] for line in file.read().splitlines()]
+        self.assertEqual(lines, ['relay: "POST /records HTTP/1.1" 201 -', "relay: live: pruned 2 package file(s), 2.0 kB"])
+
+    # The log's line for a refused request says why, beside its status.
+    def test_a_refusal_is_logged_with_its_reason(self):
+        with unittest.mock.patch.object(Quiet, "log_message") as log:
+            status, body = self.upload(b"weights")
+        self.assertEqual(status, 403)
+        lines = [call.args[0] % call.args[1:] for call in log.call_args_list]
+        self.assertIn(f'"POST /packages/{hashlib.sha256(b"weights").hexdigest()} HTTP/1.1" 403 -: {json.loads(body)["error"]}', lines)
+
+    # A 201 says a record is queued; the log's line for the batch commit says which records landed.
+    def test_a_batch_commit_is_logged_with_its_records(self):
+        self.relay.announce("python", f"runs/{RUN}")
+        path, text = claim("alice")
+        self.assertEqual(self.submit(path, text, sign(text, self.keys["alice"]))[0], 201)
+        with self.relay.lock, unittest.mock.patch("sys.stderr") as log:
+            self.relay.flush()
+        self.assertIn(f"committed 1 record(s): {path}\n", "".join(call.args[0] for call in log.write.call_args_list))
 
     def test_packages_go_up_signed_and_come_down_to_anyone(self):
         data = b"weights\n" * 1000

@@ -1,5 +1,72 @@
-.PHONY: test
+.PHONY: test rung0 repo-tokens pin yardstick idle slices slices-composes slices-train slices-merge slices-score slices-table drift
+
+PYTHON = uv run --no-project --with pyyaml==6.0.2 python
+INDEX ?= ../waldo-index
+PLAN ?= series/code.yaml
 
 # The relay needs PyYAML; the helper and the tests are standard library only.
 test:
-	uv run --no-project --with pyyaml==6.0.2 python -m unittest discover -s tests -v
+	$(PYTHON) -m unittest discover -s tests -v
+
+# Rung 0's units (repos by language, or MIXED=N units of every language, dealt by each repo's
+# tokens in TOKENS) and file filter (globs by extension and depth), from code/permissive's manifest
+# into the rung's template (plans/ladder.md, "Rung 0, sized"; plans/mixed-units.md).
+TOKENS ?= plans/repo-tokens.json
+rung0:
+	$(PYTHON) tools/rung0.py $(INDEX)/code/permissive/permissive.yaml series/code/base-20m/run.yaml $(if $(MIXED),--mixed $(MIXED) --tokens $(TOKENS))
+
+# Each repo's kept tokens, for MIXED: SHARDS names code/permissive's shard files (the manifest's five).
+repo-tokens:
+	uv run --no-project --with pyarrow python tools/repo_tokens.py $(TOKENS) $(SHARDS)
+
+# Pin a series plan's rungs to their templates and files by sha256; then raise its version and sign it.
+pin:
+	python3 tools/pin.py $(PLAN)
+
+# Score a merge on code-2 round 0's held-out records (plans/mixed-units.md), as join's closers score: copy it into
+# the baseline's home first, and name that home: WALDO_CONFIG=~/.waldo/baseline/waldo-config.json make yardstick MODEL=<merge>
+yardstick:
+	python3 tools/yardstick.py $(MODEL)
+
+# Each identity's idle time in a segment's rounds (plans/slowest-identity.md), from a runs repo clone,
+# pulled first: make idle RUNS=<runs clone> SEGMENTS="code-3 code-4"
+idle:
+	$(PYTHON) tools/idle.py $(addprefix $(RUNS)/runs/,$(SEGMENTS))
+
+# Many slices (plans/many-slices.md): two pools of 12 units from code-4's final merge, merged in subsets of 4, 8 and 12.
+# `make slices` deals the pools from code/permissive's manifest (done in the container; the dealing is committed).
+# On the Mac, with WALDO the --waldo build and WALDO_CONFIG the baseline's home, in order:
+#   make slices-composes SWEEP=~/.waldo/baseline/sweep/<any of the sweep's composes>  (names the base and code-5's units)
+#   make slices-train POOL=language   (12 units, ~10 h; POOL=mixed for its 6 new ones; no POOL for both)
+#   make slices-merge                 (each subset whose units are trained: the plain mean and the outer step)
+#   make slices-score                 (the yardstick on each merge and each unit)
+#   make slices-table
+# Each skips what's done (SLICES/done), so a pass cut short goes on with the same command.
+SLICES ?= $(HOME)/.waldo/baseline/slices
+slices:
+	$(PYTHON) tools/slices.py pools $(INDEX)/code/permissive/permissive.yaml series/code/base-20m/run.yaml --tokens $(TOKENS) > plans/many-slices/pools.json
+
+slices-composes:
+	$(PYTHON) tools/slices.py composes plans/many-slices/pools.json series/code/base-20m/run.yaml $(SWEEP) $(SLICES)
+
+slices-train:
+	$(PYTHON) tools/slices.py train $(SLICES) $(if $(POOL),--pool $(POOL))
+
+slices-merge:
+	$(PYTHON) tools/slices.py merge $(SLICES)
+
+slices-score:
+	$(PYTHON) tools/slices.py score $(SLICES)
+
+slices-table:
+	$(PYTHON) tools/slices.py table $(SLICES)
+
+# Drift or the restart (plans/outer-step-experiment.md, under "Its result"): one of code-5's round-0 units trained again
+# from the same base by its own seeds at 32, 85 and 170 steps, scored beside itself at 341; ~45 minutes, one GPU. On the
+# Mac, as for the slices: make drift SWEEP=~/.waldo/baseline/sweep/<any of the sweep's composes> [UNIT=mix-1]
+DRIFT ?= $(HOME)/.waldo/baseline/drift
+drift:
+	$(PYTHON) tools/slices.py drift series/code/base-20m/run.yaml $(SWEEP) $(DRIFT) --unit $(or $(UNIT),mix-1)
+	$(PYTHON) tools/slices.py train $(DRIFT)
+	$(PYTHON) tools/slices.py score $(DRIFT)
+	$(PYTHON) tools/slices.py table $(DRIFT)

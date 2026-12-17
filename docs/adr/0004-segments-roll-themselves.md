@@ -96,7 +96,8 @@ reader re-derives it before joining.
   line can't skip the re-derivation. A series with no plan is its organizer's to vouch for, as now.
 - **The rule for writing a segment** moves into waldo-join, beside `sidecar()` and `decided()`, so
   the relay and every reader run the same code. `relay.py next` stays, for an organizer who rolls
-  by hand, and writes with that same rule.
+  by hand, and writes with that same rule, from the last decided round's merge. It refuses a
+  series whose plan has a ladder (ADR 0006), which only the relay rolls, or whose plan doesn't check.
 - **Every client follows the same rules, so every client updates first.** An old waldo-join
   doesn't read end marks, and would start round k+1 in a segment that's ending. waldo-join carries
   `PROTOCOL`, a number for the rules it follows, and the page says the relay's: the relay runs the

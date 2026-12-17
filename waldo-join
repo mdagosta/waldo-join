@@ -8,8 +8,10 @@ import hashlib
 import json
 import os
 import platform
+import pwd
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -23,7 +25,7 @@ from pathlib import Path
 NAMESPACE = "waldo-join"
 PACKAGE_NAMESPACE = "waldo-join-package"
 SERIES_NAMESPACE, REQUEST_NAMESPACE = "waldo-join-series", "waldo-join-request"
-PROTOCOL = 1  # the rules this waldo-join follows; a relay's page asking for more means update before the next step (ADR 0004)
+PROTOCOL = 2  # the rules this waldo-join follows; a relay's page asking for more means update before the next step (ADR 0004)
 KEY = re.compile(r"ssh-[a-z0-9-]+ [A-Za-z0-9+/]+=*")
 EMAIL = re.compile(r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~.-]+@[A-Za-z0-9.-]+")
 RECORD = re.compile(r"runs/([a-z0-9][a-z0-9._-]{0,63})/rounds/round-([0-9]{4})/(claims|submissions|merges)/([A-Za-z0-9._-]+)\.yaml")
@@ -31,6 +33,7 @@ RECORD_KINDS = {"claims": "waldo-join-claim", "submissions": "waldo-join-submiss
 IDENTITY = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 RESERVED = {"logs", "python", "waldo", "waldo-join"}
 FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+ENDED = "ended.yaml"  # beside a run file, as join reads it: the run has ended
 SHA256 = re.compile(r"[0-9a-f]{64}")
 FLOW_SCALAR = re.compile(r'''\s*(?:"([^"]*)"|'([^']*)'|((?:[^,{}\[\]:]|:(?![\s,}\]]|$))*))''')
 COMMIT = re.compile(r"[0-9a-f]{7,40}")
@@ -38,11 +41,13 @@ REPO_PATH = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)
 HOT, WARM, COOL = 55.0, 50.0, 38.0  # waldito's, as its launch.env set them on the M2 Max; in C
 COLD = 20.0
 LOG_BYTES, LOG_FILES = 10 << 20, 5
+CHECKPOINT_MINUTES = "15"  # a save at least this often, so a sleep or a crash loses little
 REPORT = 300  # seconds between status lines on screen, waldito's pace
 NETWORK = re.compile(r"(?i)could not resolve host|failed to connect|connection (refused|reset)|network is unreachable|broken pipe|timed out"
                      r"|nodename nor servname|name or service not known|failure in name resolution|can't reach the (relay|runs repo)")
 BLUE, LAVENDER, GREEN, YELLOW, RED, CYAN = (0x5B, 0x8D, 0xEF), (0xAF, 0x87, 0xFF), (0x98, 0xC3, 0x79), (0xE5, 0xC0, 0x7B), (0xE0, 0x6C, 0x75), (0x56, 0xB6, 0xC2)
 GRAY = (0x9C, 0xA3, 0xAF)
+BANDS = {"cold": CYAN, "cool": GREEN, "warm": YELLOW, "hot": RED}  # the thermostat's bands, as the heat's color
 KINDS = {"round": ("▶", BLUE), "merged": ("✓", GREEN), "done": ("✓", GREEN), "enroll": ("?", YELLOW), "wait": ("→", YELLOW),
          "queued": ("→", YELLOW), "warning": ("!", YELLOW), "online": ("✓", GREEN), "joined": ("✓", GREEN), "error": ("!", RED), "setup": (" ", CYAN),
          "ready": (" ", CYAN), "store": (" ", CYAN), "prompt": (" ", CYAN), "update": (" ", CYAN)}
@@ -109,15 +114,23 @@ class Screen:
         if self.log:
             self.log.write(source, text)
 
-    # A status line: its fields in order, with a priority each; a narrow screen drops the least useful first.
+    # A status line: its fields in order, with a priority each and maybe a color; a narrow screen drops the least useful first.
     def status(self, symbol, action, fields, note=None):
         with self.lock:
             room, shown = shutil.get_terminal_size().columns - 18, [field for field in fields if field[1]]
-            while self.tty and len(shown) > 1 and len("  ".join(text for _, text in shown)) > room:
+            while self.tty and len(shown) > 1 and len("  ".join(field[1] for field in shown)) > room:
                 shown.remove(max(shown, key=lambda field: field[0]))
-            line = self.fit("  ".join(printable(text) for _, text in shown), room)
-            print(f"{self.paint(symbol, BLUE)} {self.dim(time.strftime('%H:%M'))} {self.paint(f'{action:<8}', LAVENDER)} {self.paint(line, GRAY)}", flush=True)
-        self.note("status: " + (note or " | ".join(text for _, text in fields if text)))
+            whole = "  ".join(printable(field[1]) for field in shown)
+            runs = []  # neighbours of one color painted as one
+            for field in shown:
+                rgb = field[2] if len(field) > 2 and field[2] else GRAY
+                if runs and runs[-1][1] == rgb:
+                    runs[-1][0] += "  " + printable(field[1])
+                else:
+                    runs.append([printable(field[1]), rgb])
+            line = "  ".join(self.paint(text, rgb) for text, rgb in runs) if self.fit(whole, room) == whole else self.paint(self.fit(whole, room), GRAY)
+            print(f"{self.paint(symbol, BLUE)} {self.dim(time.strftime('%H:%M'))} {self.paint(f'{action:<8}', LAVENDER)} {line}", flush=True)
+        self.note("status: " + (note or " | ".join(field[1] for field in fields if field[1])))
 
 
 def span(seconds):
@@ -209,6 +222,32 @@ def uncomment(line):
 
 # The run file's join block, read as join reads its fields; block sequences are skipped.
 def join_block(text):
+    block = document(text).get("join")
+    return block if isinstance(block, dict) else {}
+
+
+# The files a run file names beside it, which join reads and pins: its tokenizer's artifact_path. read gives a
+# file's text by its path in the runs repo; None if one isn't there.
+def beside(run, text, read):
+    architecture = document(text).get("architecture")
+    tokenizer = architecture.get("tokenizer") if isinstance(architecture, dict) else None
+    path = tokenizer.get("artifact_path") if isinstance(tokenizer, dict) else None
+    if not isinstance(path, str):
+        return {}
+    content = read(f"{run}/{path}") if FILE.fullmatch(path) else None
+    return {path: content} if content is not None else None
+
+
+# Whether a segment's run file, or a file beside it, changed once its rounds began, which join would take as a new run
+# from round 0 while the relay and waldo-join still count the old rounds. Its rounds, sidecar and end mark may change.
+# git runs a git command in the runs repo's clone, giving its output; at is the commit read.
+def edited(git, run, at):
+    first = git("log", "--reverse", "--format=%H", at, "--", f"{run}/rounds").split()
+    excluded = [f":(exclude){run}/{path}" for path in ("rounds", "waldo-join.yaml", "waldo-join.yaml.sig", ENDED)]
+    return bool(first) and bool(git("log", "--format=%H", f"{first[0]}..{at}", "--", run, *excluded).split())
+
+
+def document(text):
     root = {}
     stack = [(-1, root)]
     lines, index = text.splitlines(), 0
@@ -241,8 +280,7 @@ def join_block(text):
                     index += 1
         else:
             stack[-1][1][key.strip("'\"")] = value[1:-1] if len(value) > 1 and value[0] == value[-1] and value[0] in "'\"" else value
-    block = root.get("join")
-    return block if isinstance(block, dict) else {}
+    return root
 
 
 def identity_keys(block):
@@ -281,7 +319,7 @@ def scalar(text):
 
 
 # runs/<run>/waldo-join.yaml, beside run.yaml: the segment's waldo commit, progress prompts and how to run them, and provider file.
-def sidecar(text):
+def sidecar_fields(text):
     found, key, lines, index = {}, None, (text or "").splitlines(), 0
     try:
         while index < len(lines):
@@ -302,10 +340,25 @@ def sidecar(text):
                 found[key] = flow(value) if value[:1] == "[" else scalar(value) if value else []
     except (ValueError, IndexError):
         raise ValueError("it isn't the YAML waldo-join reads") from None
+    return found
+
+
+def sidecar(text):
+    found = sidecar_fields(text)
     prompts, provider = found.get("prompts"), found.get("provider")
     return {"waldo": found.get("waldo"), "prompts": [item for item in prompts if isinstance(item, str) and item] if isinstance(prompts, list) else [],
             "mode": "raw" if found.get("mode") == "raw" else "chat",
             "provider": provider if isinstance(provider, str) and REPO_PATH.fullmatch(provider) else None}
+
+
+# A laddered segment's rung, and the rung's decided rounds before it (ADR 0006); (None, None) outside a ladder.
+def place(text):
+    try:
+        found = sidecar_fields(text)
+    except ValueError:
+        return None, None
+    rung, spent = found.get("rung"), str(found.get("spent", ""))
+    return (rung, int(spent)) if isinstance(rung, str) and IDENTITY.fullmatch(rung) and spent.isdigit() else (None, None)
 
 
 def number(value):
@@ -315,19 +368,33 @@ def number(value):
 def decision(record):
     accepted = [[unit.get("unit"), unit.get("identity"), unit.get("model_sha256")] for unit in record.get("accepted") or [] if isinstance(unit, dict)] \
         if isinstance(record.get("accepted"), list) else []
+    files = record.get("files") if isinstance(record.get("files"), dict) else {}
+    pinned = sorted([str(name), digest] for name, digest in files.items() if name in DECIDED_FILES or str(name).startswith("provenance-"))
     gate = record.get("gate") if isinstance(record.get("gate"), dict) else {}
-    return json.dumps([record.get("base_sha256"), record.get("method"), record.get("model_sha256"), accepted, gate.get("passed")], default=str)
+    return json.dumps([record.get("base_sha256"), record.get("method"), record.get("model_sha256"), accepted, pinned,
+                       gate.get("after"), gate.get("passed")], default=str)
 
 
-# A round's votes as join counts them, one merge per close slot from its holder, and the quorum to decide.
+# The files closers pin in a merge's decision, beside provenance-*: join's decidedFiles.
+DECIDED_FILES = {"config.json", "tokenizer_config.json", "special_tokens_map.json", "tokenization_openwaldo.py", "openwaldo_tokenizer.json",
+                 "TRAINING-CLOSURE.json", "JOIN-ROUND.json", "momentum.safetensors"}
+
+
+# A round's votes as join counts them, one merge per close slot from its holder, and the quorum to decide. As join
+# reads claims, by slot and then attempt, an identity holds the first close slot it claimed; its others don't count.
+# As join's validMerge, a merge is a vote only if it's this run's and starts from the round before's decided merge (the
+# plan's base, or none, for round 0); the stage and gate join also checks need its schedule, and aren't read here.
 def votes(records, plan, round_number):
-    holders, merges = {}, {}
-    for record in sorted(records, key=lambda record: number(record.get("attempt")) or 0):
+    holders, merges, held = {}, {}, {}
+    before = decided(records, plan, round_number - 1) if round_number > 0 else plan.get("base") if isinstance(plan.get("base"), dict) else None
+    chain = before.get("model_sha256") if before else None
+    for record in sorted(records, key=lambda record: (str(record.get("slot")), number(record.get("attempt")) or 0)):
         if record.get("round") != round_number:
             continue
         if record.get("kind") == "waldo-join-claim" and str(record.get("slot")).startswith("close-") and number(record.get("attempt")):
-            holders[record["slot"]] = record.get("identity")
-        elif record.get("kind") == "waldo-join-merge":
+            if held.setdefault(record.get("identity"), record["slot"]) == record["slot"]:
+                holders[record["slot"]] = record.get("identity")
+        elif record.get("kind") == "waldo-join-merge" and record.get("run") == plan.get("name") and record.get("base_sha256") == chain:
             merges[record.get("identity")] = record
     identities, closers = plan.get("identities"), str(plan.get("closers") or 3)
     closing = int(closers) if closers.isdigit() else 3
@@ -340,15 +407,28 @@ def votes(records, plan, round_number):
     return found, closing // 2 + 1
 
 
-# A round's merge as join decides it: a quorum of votes agreeing; None until then.
-def decided(records, plan, round_number):
+# Every vote agreeing on a round's merge, once a quorum does as join decides it, the first the merge join keeps; [] until then.
+def agreeing(records, plan, round_number):
     found, quorum = votes(records, plan, round_number)
-    agreeing = {}
+    groups = {}
     for vote in found:
-        agreeing.setdefault(decision(vote), []).append(vote)
-        if len(agreeing[decision(vote)]) == quorum:
-            return agreeing[decision(vote)][0]
-    return None
+        groups.setdefault(decision(vote), []).append(vote)
+        if len(groups[decision(vote)]) == quorum:
+            return [other for other in found if decision(other) == decision(vote)]
+    return []
+
+
+# A round's merge as join decides it; None until then.
+def decided(records, plan, round_number):
+    return next(iter(agreeing(records, plan, round_number)), None)
+
+
+# The last round join takes as decided: it reads rounds in order from 0 and stops at the first undecided one; None if 0 isn't.
+def last_decided(records, plan):
+    round_number = 0
+    while decided(records, plan, round_number):
+        round_number += 1
+    return round_number - 1 if round_number else None
 
 
 def waiting_on(records, round_number, me, now):
@@ -394,6 +474,13 @@ def gate_rounds(text):
             marker, item = indent, {}
             items.append(item)
             body = body[1:].strip()
+            if body.startswith("{"):  # a flow mapping as the item: - {after: pretrain, extra_rounds: 3}
+                try:
+                    found = flow(body)
+                except ValueError:
+                    found = None
+                item.update({key: found[key] for key in ("after", "extra_rounds") if isinstance(found, dict) and key in found})
+                continue
         key, _, value = body.partition(":")
         if inside and item is not None and key.strip() in ("after", "extra_rounds"):
             item[key.strip()] = scalar(value.strip())
@@ -405,28 +492,46 @@ def gate_rounds(text):
     return found
 
 
+def stage_rounds(block):
+    rounds = block.get("rounds") if isinstance(block.get("rounds"), dict) else {}
+    return {stage: int(rounds[stage]) if str(rounds.get(stage, "")).isdigit() else 0 for stage in ("pretrain", "posttrain")}
+
+
+# A segment's rounds as join's Schedule lays them out, merge_at giving a round's decided merge or None: a bootstrap round
+# without a base, each stage's rounds, and right after a gated stage's last, the extra rounds its gate adds while it
+# fails. Each round is ("round", what its gate adds if it fails, while undecided) or ("extra", k, of); then whether the
+# last extra failed too, ending the segment, and whether a gate is undecided, taken to pass for the rounds after it.
+def slots(block, gates, merge_at):
+    laid, stopped, undecided = [] if block.get("base") else [("round", 0)], False, False
+    for stage, count in stage_rounds(block).items():
+        laid += [("round", 0)] * count
+        for added in range(1, gates[stage] + 2) if count and stage in gates else ():
+            merge = merge_at(len(laid) - 1)
+            gate = merge.get("gate") if merge else None
+            if not merge:
+                undecided, laid[-1] = True, ("round", gates[stage]) if added == 1 else laid[-1]
+                break
+            passed = isinstance(gate, dict) and gate.get("passed") is True
+            stopped = not passed and added > gates[stage]  # its last extra round failed too
+            if passed or stopped:
+                break
+            laid.append(("extra", added, gates[stage]))
+        if stopped:
+            break
+    return laid, stopped, undecided
+
+
 # The round a segment ends on, as join's Schedule finds it from decided merges: (round, stopped), or None while a gate's is open.
 def last_round(block, gates, merges):
-    rounds = block.get("rounds") if isinstance(block.get("rounds"), dict) else {}
-    slots = 0 if block.get("base") else 1
-    for stage in ("pretrain", "posttrain"):
-        count = int(rounds.get(stage)) if str(rounds.get(stage, "")).isdigit() else 0
-        slots, added = slots + count, 0
-        while stage in gates and count:
-            if slots - 1 not in merges:
-                return None
-            gate = merges[slots - 1].get("gate")
-            if isinstance(gate, dict) and gate.get("passed") is True:
-                break
-            if added == gates[stage]:
-                return slots - 1, True
-            slots, added = slots + 1, added + 1
-    return slots - 1, False
+    laid, stopped, undecided = slots(block, gates, merges.get)
+    return None if undecided else (len(laid) - 1, stopped)
 
 
+# As join reads them, in order from round 0 up to the first undecided one.
 def segment_end(text, records):
-    block, rounds = join_block(text), {record.get("round") for record in records if number(record.get("round")) is not None}
-    merges = {round_number: merge for round_number in rounds if (merge := decided(records, block, round_number))}
+    block = join_block(text)
+    last = last_decided(records, block)
+    merges = {round_number: decided(records, block, round_number) for round_number in range(last + 1 if last is not None else 0)}
     end = last_round(block, gate_rounds(text), merges)
     return (end[0], merges[end[0]], end[1]) if end and end[0] in merges else None
 
@@ -447,8 +552,13 @@ def plain(value):
     return quoted(value)
 
 
-# The run file's text with the join block's name, base and (given) identities replaced; the rest, comments included, as it was.
-def rebased(text, name, base, identities=None):
+# The run file's text with the join block's name, base and (given) identities, merge and rounds replaced; the rest, comments included, as it was.
+def flow_mapping(mapping):
+    written = lambda value: plain(value) if isinstance(value, str) else str(value).lower() if isinstance(value, bool) else repr(value)
+    return "{" + ", ".join(f"{key}: {written(value)}" for key, value in mapping.items()) + "}"
+
+
+def rebased(text, name, base, identities=None, merge=None, rounds=None):
     lines = text.splitlines()
     start = next((index for index, line in enumerate(lines) if re.match(r"join:\s*(#.*)?$", line)), None)
     if start is None:
@@ -474,13 +584,20 @@ def rebased(text, name, base, identities=None):
         end += len(block) - (past - first if first is not None else 0)
 
     named, after = field("name")
-    if named is None:
-        raise ValueError("the run file's join block has no name")
+    if named is None:  # a rung's template names no segment
+        named, after = start + 1, start + 1
+        end += 1
+    else:
+        end -= after - named - 1
     lines[named:after] = [f"{pad}name: {plain(name)}"]
-    end -= after - named - 1
-    block = [f"{pad}base:"] + [f"{pad}  {key}: {plain(base[key])}" for key in ("model", "url", "model_sha256")]
-    put("base", block + [f"{pad}  files:"] + [f"{pad}    {plain(file)}: {plain(digest)}"
-                                              for file, digest in sorted(base["files"].items(), key=lambda item: item[0].lower())], named + 1)
+    if base is not None:
+        block = [f"{pad}base:"] + [f"{pad}  {key}: {plain(base[key])}" for key in ("model", "url", "model_sha256")]
+        put("base", block + [f"{pad}  files:"] + [f"{pad}    {plain(file)}: {plain(digest)}"
+                                                  for file, digest in sorted(base["files"].items(), key=lambda item: item[0].lower())], named + 1)
+    if merge is not None:
+        put("merge", [f"{pad}merge: {flow_mapping(merge)}"], named + 1)
+    if rounds is not None:
+        put("rounds", [f"{pad}rounds: {flow_mapping(rounds)}"], named + 1)
     if identities is not None:
         put("identities", [f"{pad}identities:"] + [line for identity, key in identities.items()
                                                     for line in (f"{pad}  {plain(identity)}:", f"{pad}    key: {plain(key)}")], end)
@@ -488,11 +605,11 @@ def rebased(text, name, base, identities=None):
 
 
 # The next segment's run file, headed by where it came from; full-line comments naming the series' segments described the old one.
-def roll(text, name, base, identities, header):
+def roll(text, name, base, identities, header, merge=None, rounds=None):
     old = str(join_block(text).get("name") or "")
     stem = re.sub(r"[0-9]+$", "", old)
     named = re.compile(r"(?<![A-Za-z0-9._-])" + re.escape(stem) + (r"[0-9]+" if stem != old else "") + r"(?![A-Za-z0-9_-])")
-    written = rebased(text, name, base, identities)
+    written = rebased(text, name, base, identities, merge, rounds)
     return f"# {header}\n" + "".join(line for line in written.splitlines(keepends=True)
                                      if not (line.lstrip().startswith("#") and old and named.search(line)))
 
@@ -508,17 +625,48 @@ def newcomers(plan, requests, block):
             if identity not in listed and identity not in drop and admitted(plan, record["key"])}
 
 
-# The segment after `last` as the relay writes it and every reader re-derives it (ADR 0004); None if it can't end there.
-def rolled(last, text, old_sidecar, records, plan, requests, round_number, waldo):
+# A rung's template and files from the runs repo, each as the plan pins it; ValueError says which isn't.
+def rung_files(step, read):
+    path, files = step["template"]["path"], {}
+    for name, where, digest in [("run.yaml", path, step["template"]["sha256"])] + \
+            [(name, f"{path.rsplit('/', 1)[0]}/{name}", digest) for name, digest in sorted(step.get("files", {}).items())]:
+        text = read(where)
+        if text is None or hashlib.sha256(text.encode()).hexdigest() != digest:
+            raise ValueError(f"{where} isn't the file the plan pins" if text is not None else f"{where} isn't in the runs repo")
+        files[name] = text
+    template = files.pop("run.yaml")
+    block = join_block(template)
+    if not any(stage_rounds(block)[stage] for stage in gate_rounds(template)):
+        raise ValueError(f"{path} gates no stage it has rounds for, so its rung could never pass")
+    if "base" in block or "identities" in block:
+        raise ValueError(f"{path} names a base or identities, which each segment gets for itself")
+    return template, files
+
+
+# Where a laddered series goes after a segment ends on round_number (ADR 0006): (status, rung, spent, why).
+# next: the next rung; again: the same rung; done: the last rung passed; spent: its budget is; refused: why says.
+def ladder_step(plan, old_sidecar, end, round_number):
+    rung, spent = place(old_sidecar)
+    names = [step["rung"] for step in plan["ladder"]]
+    if rung not in names:
+        return "refused", None, None, f"its waldo-join.yaml names no rung of the plan's ladder ({rung or 'none'})"
+    index, spent = names.index(rung), spent + round_number + 1
+    if end and end[0] == round_number and not end[2]:  # its every gate passed
+        return ("done", plan["ladder"][index], spent, None) if index + 1 == len(names) else ("next", plan["ladder"][index + 1], 0, None)
+    step = plan["ladder"][index]
+    return ("spent" if spent >= step["rounds"] else "again"), step, spent, None
+
+
+# The segment after `last` as the relay writes it and every reader re-derives it (ADRs 0004, 0006); None if it can't end there.
+# `read` gives a runs repo file's text at the commit before it, for a ladder's templates.
+def rolled(last, text, old_sidecar, records, plan, requests, round_number, waldo, read=None):
     block = join_block(text)
     coming, merge, end = newcomers(plan, requests, block), decided(records, block, round_number), segment_end(text, records)
-    if plan.get("paused") or not merge or end and end[2]:
+    if plan.get("paused") or not merge or end and end[2] and not plan.get("ladder"):
         return None
-    rounds = {record.get("round") for record in records if number(record.get("round")) is not None}
-    latest = max((other for other in rounds if decided(records, block, other)), default=None)
     gate = merge.get("gate")
     # An early end keeps every decided round, and never takes a merge its gate refused.
-    early = coming and round_number + 1 >= plan["early"] and round_number == latest and (end is None or round_number < end[0]) \
+    early = coming and round_number + 1 >= plan["early"] and round_number == last_decided(records, block) and (end is None or round_number < end[0]) \
         and (gate is None or isinstance(gate, dict) and gate.get("passed") is True)
     if not (end and end[0] == round_number or early):
         return None
@@ -531,12 +679,25 @@ def rolled(last, text, old_sidecar, records, plan, requests, round_number, waldo
     old = sidecar(old_sidecar)
     kept = {"mode": plan.get("mode") or old["mode"], "provider": plan.get("provider") or old["provider"]}
     kept = {key: value for key, value in kept.items() if value and value != "chat"}
-    written = roll(text, name, base, identities, f"{name}: rolled by the relay from {path}")
-    read = join_block(written)
-    if (read.get("name"), read.get("base"), identity_keys(read)) != (name, base, identities):
+    source, files, where = text, beside(last, text, read or (lambda path: None)), None
+    if files is None:
+        return None  # the run file names a file that isn't beside it
+    if plan.get("ladder"):
+        status, step, spent, _ = ladder_step(plan, old_sidecar, end, round_number)
+        if status not in ("next", "again") or read is None:
+            return None
+        try:
+            source, files = rung_files(step, read)
+        except ValueError:
+            return None
+        where = (step["rung"], spent)
+    written = roll(source, name, base, identities, f"{name}: rolled by the relay from {path}")
+    found = join_block(written)
+    if (found.get("name"), found.get("base"), identity_keys(found)) != (name, base, identities):
         return None  # the run file's layout defeats the rewrite; the organizer writes this segment
-    return (f"runs/{name}", written, sidecar_text(name, waldo, plan["prompts"] if plan.get("prompts") is not None else old["prompts"], kept),
-            path, coming, {"name": name, "base": base, "identities": identities})
+    return (f"runs/{name}", written, sidecar_text(name, waldo, plan["prompts"] if plan.get("prompts") is not None else old["prompts"], kept, where),
+            path, coming, {"name": name, "base": base, "identities": identities}, {f"runs/{name}/{file}": content for file, content in files.items()},
+            source)
 
 
 def pinned_base(merge):
@@ -548,9 +709,10 @@ def pinned_base(merge):
     return base
 
 
-def sidecar_text(name, waldo, prompts, kept):
+def sidecar_text(name, waldo, prompts, kept, where=None):
     return (f"# waldo-join's, beside run.yaml: everyone in {name} runs this waldo, and sees these prompts answered after each merge.\n"
             f"waldo: {waldo}\n" + "".join(f"{key}: {quoted(value)}\n" for key, value in kept.items())
+            + (f"rung: {where[0]}\nspent: {where[1]}\n" if where else "")
             + "prompts:\n" + "".join(f"  - {quoted(prompt)}\n" for prompt in prompts))
 
 
@@ -613,10 +775,25 @@ def series_plan(text, signature, series, organizer=None):
               isinstance(plan.get("paused", False), bool), plan.get("waldo", "main") == "main" or bool(COMMIT.fullmatch(str(plan.get("waldo")))),
               prompts is None or isinstance(prompts, list) and all(isinstance(item, str) for item in prompts),
               plan.get("mode") in (None, "chat", "raw"), plan.get("provider") is None or bool(REPO_PATH.fullmatch(str(plan["provider"]))),
-              isinstance(drop, list) and all(isinstance(item, str) and IDENTITY.fullmatch(item) for item in drop)]
+              isinstance(drop, list) and all(isinstance(item, str) and IDENTITY.fullmatch(item) for item in drop),
+              "ladder" not in plan or climbable(plan["ladder"], series)]
     if not all(checks):
-        return None, "it needs a version and early (each 1 or more), and admit, paused, waldo, prompts, mode, provider and drop as ADR 0004 gives them"
+        return None, ("it needs a version and early (each 1 or more), and admit, paused, waldo, prompts, mode, provider and drop as ADR 0004 gives "
+                      "them, and a ladder as ADR 0006 does")
     return plan, None
+
+
+# A plan's ladder: rungs by name, once each, each a template under series/<series>/, its files beside it, and a budget of rounds.
+def climbable(ladder, series):
+    def rung(step):
+        template, files, rounds = step.get("template"), step.get("files", {}), step.get("rounds")
+        return isinstance(step.get("rung"), str) and bool(IDENTITY.fullmatch(step["rung"])) and isinstance(template, dict) \
+            and isinstance(template.get("path"), str) and bool(REPO_PATH.fullmatch(template["path"])) and template["path"].startswith(f"series/{series}/") \
+            and SHA256.fullmatch(str(template.get("sha256"))) is not None and isinstance(files, dict) \
+            and all(FILE.fullmatch(name) and name not in ("run.yaml", "waldo-join.yaml") and SHA256.fullmatch(str(digest)) for name, digest in files.items()) \
+            and isinstance(rounds, int) and not isinstance(rounds, bool) and rounds >= 1
+    return isinstance(ladder, list) and bool(ladder) and all(isinstance(step, dict) and rung(step) for step in ladder) \
+        and len({step["rung"] for step in ladder}) == len(ladder)
 
 
 def admitted(plan, key):
@@ -713,11 +890,50 @@ def sensor(path):
         return None
 
 
-def heat_text(reading):
+def heat_text(reading, cold="idle, no reading"):
     if reading is None:
         return "heat unreadable here"
     temperature, fan = reading[:2]
-    return (f"{temperature:.0f}C" if temperature >= COLD else "idle, no reading") + (" fan n/a" if fan is None else f" fan {fan:.0f} rpm")
+    return (f"{temperature:.0f}C" if temperature >= COLD else cold) + (" fan n/a" if fan is None else f" fan {fan:.0f} rpm")
+
+
+# The thermostat's band for a reading: below COOL it climbs fast, to WARM slowly, to HOT it steps down, past HOT or with a fan it halves.
+def band(reading):
+    temperature, fan = reading[:2]
+    if temperature > HOT or (platform.system() == "Darwin" and fan):
+        return "hot"
+    if temperature > WARM:
+        return "warm"
+    return "cold" if temperature < COOL else "cool"
+
+
+# The heat's color on the status line is its band's, so it says what the thermostat does next; a cold or missing reading has none.
+def heat_color(reading):
+    return BANDS[band(reading)] if reading and reading[0] >= COLD else None
+
+
+# A segment's rounds as the user reads them, counted from 1, as join lays them out from the decided merges (slots):
+# [(name, what an undecided gate would add if it fails)].
+def schedule(block, gates, records):
+    laid = slots(block, gates, lambda round_number: decided(records, block, round_number))[0]
+    return [(f"round {index + 1} (the gate's extra {slot[1]}/{slot[2]})", "") if slot[0] == "extra"
+            else (f"round {index + 1}/{len(laid)}", f" (+{slot[1]} if the gate fails)" if slot[1] else "") for index, slot in enumerate(laid)]
+
+
+# A round as the user reads it, by the segment's schedule; the status line adds what a gate may add.
+def round_name(number, names, gate=False):
+    if number >= len(names):
+        return f"round {number + 1}"
+    name, more = names[number]
+    return name + (more if gate else "")
+
+
+# waldo train's own form for a time left: "1h 32m", "27m 20s".
+def compact_duration(seconds):
+    days, seconds = divmod(int(seconds), 86400)
+    hours, seconds = divmod(seconds, 3600)
+    minutes, seconds = divmod(seconds, 60)
+    return f"{days}d {hours}h" if days else f"{hours}h {minutes}m" if hours else f"{minutes}m {seconds}s" if minutes else f"{seconds}s"
 
 
 class Unreachable(Exception):
@@ -812,9 +1028,12 @@ class Joiner:
         self.wait = args.wait
         self.hashes, self.merged, self.verified = {}, {}, set()
         self.training = threading.Event()
-        self.reading, self.doing, self.where, self.missing, self.updated = None, "starting", "", 0.0, time.monotonic()
+        self.reading, self.doing, self.missing, self.updated = None, "starting", 0.0, time.monotonic()
+        self.run_name, self.round, self.tally, self.schedules = "", 0, "", {}  # where the pass is, and each run's (block, gates, records)
+        self.laddered = False  # whether the series climbs a ladder, so a gate's end rolls on
+        self.along, self.began = "", None  # how far the unit is, and its first step since it started or resumed: (step, time)
         self.symbol, self.passing, self.next_check, self.reported, self.shown = "▶", None, 0.0, None, None
-        self.unit, self.saved, self.key_line, self.checked_update, self.refused = "", None, "", 0.0, None
+        self.unit, self.saved, self.key_line, self.checked_update, self.refused = "", False, "", 0.0, None
         self.prepared, self.noted, self.failures, self.errors, self.completed, self.unsent = None, None, 0, 0, None, None
         self.offline, self.battery, self.clock, self.clock_lock = None, False, (time.time(), time.monotonic()), threading.Lock()
         self.left, self.unanswered = set(), []
@@ -955,9 +1174,20 @@ class Joiner:
         shown = subprocess.run(["git", "-C", str(clone), "show", f"{at}:{path}"], capture_output=True)
         return shown.stdout.decode() if shown.returncode == 0 else None
 
+    # The run's join block; it, its gates and the records last read are kept for the rounds' names.
     def plan(self, clone, run):
         text = self.show(clone, f"{run}/run.yaml")
-        return join_block(text) if text else {}
+        block = join_block(text) if text else {}
+        self.schedules[Path(run).name] = (block, gate_rounds(text or ""), self.schedules.get(Path(run).name, ({}, {}, []))[2])
+        return block
+
+    def round_text(self, run, number, gate=False):
+        found = self.schedules.get(Path(run).name)
+        return round_name(number, schedule(*found) if found else [], gate=gate)
+
+    # Where the pass is: "code-2 round 4/4", and before it trains, the round's count.
+    def position(self):
+        return f"{self.run_name} {self.round_text(self.run_name, self.round, gate=True)}" + (f": {self.tally}" if self.tally else "") if self.run_name else ""
 
     def listing(self, clone, directory, at="origin/HEAD"):
         return subprocess.run(["git", "-C", str(clone), "ls-tree", "-r", "--name-only", at, "--", directory],
@@ -1040,8 +1270,10 @@ class Joiner:
             sent += 1
         uploaded_path.write_text(json.dumps(sorted(uploaded)))
         records, _ = self.records(clone, run, plan)
+        # Join prunes what rounds before the last decided one left; fetching it would put it back.
+        last = last_decided(records, plan) or 0
         wanted = [(f"{plan.get('name', '')}/{record['identity']}", record.get("url", ""), record.get("files") or {})
-                  for record in records if record.get("files")]
+                  for record in records if record.get("files") and (number(record.get("round")) or 0) >= last]
         base = plan.get("base") or {}
         if isinstance(base, dict) and base.get("url"):
             wanted.append((None, base["url"], base.get("files") or {}))
@@ -1104,7 +1336,9 @@ class Joiner:
     # In a planned series, join a segment only if it re-derives or its organizer signed it (ADR 0004): None, or why not.
     def rederive(self, page, clone, run):
         text, written_sidecar = self.show(clone, f"{run}/run.yaml") or "", self.show(clone, f"{run}/waldo-join.yaml")
-        series, seen = str(page.get("series")), hashlib.sha256(json.dumps([run, text, written_sidecar]).encode()).hexdigest()
+        # What join reads beside it: not its rounds, nor the relay's mark that it ended, written after it began.
+        own = {path: self.show(clone, path) for path in self.listing(clone, run) if not path.startswith(f"{run}/rounds/") and path != f"{run}/{ENDED}"}
+        series, seen = str(page.get("series")), hashlib.sha256(json.dumps([run, text, written_sidecar, sorted(own.items())]).encode()).hexdigest()
         joined = []
         if seen in self.answers.saved.setdefault("rederived", []):  # kept through a self-update, whose rule may differ
             return None
@@ -1116,8 +1350,8 @@ class Joiner:
         if not plan and (why or header or self.args.url in self.answers.saved["organizers"]):
             return f"{run} is in {series}, whose plan doesn't check at {at}: {why or 'there is none'}; waldo-join won't join it"
         if plan and not header:
-            signed = all(ssh_verify("organizer", plan["organizer"], content.encode(), self.show(clone, f"{path}.sig") or "", SERIES_NAMESPACE)
-                         for path, content in ((f"{run}/run.yaml", text), (f"{run}/waldo-join.yaml", written_sidecar)) if content is not None)
+            signed = all(ssh_verify("organizer", plan["organizer"], (content or "").encode(), own.get(f"{path}.sig") or "", SERIES_NAMESPACE)
+                         for path, content in own.items() if not path.endswith(".sig"))
             if not signed:
                 return f"{run} isn't one the relay rolled, and {series}'s organizer didn't sign it; waldo-join won't join it"
         elif plan:
@@ -1131,8 +1365,10 @@ class Joiner:
             last_text = self.show(clone, f"{last}/run.yaml", at) or ""
             waldo = sidecar(written_sidecar)["waldo"] if plan.get("waldo", "main") == "main" else plan["waldo"]  # main's: checked when built
             derived = rolled(last, last_text, self.show(clone, f"{last}/waldo-join.yaml", at),
-                             self.records(clone, last, join_block(last_text), at)[0], plan, requests, round_number, waldo)
-            if not derived or derived[:3] != (run, text, written_sidecar):
+                             self.records(clone, last, join_block(last_text), at)[0], plan, requests, round_number, waldo,
+                             read=lambda path: self.show(clone, path, at))
+            if not derived or derived[:3] != (run, text, written_sidecar) \
+                    or own != {f"{run}/run.yaml": text, f"{run}/waldo-join.yaml": written_sidecar, **derived[6]}:
                 return f"{run} doesn't re-derive from {series}'s plan, its requests and {last}'s merges, so waldo-join won't join it; tell the organizer"
             was = sidecar(self.show(clone, f"{last}/waldo-join.yaml", at))["waldo"]
             try:
@@ -1168,6 +1404,14 @@ class Joiner:
             return None, f"{error}, to build the waldo {run} names; trying again"
         return (full, None) if full else (None, f"{run} names waldo {wanted}, which isn't a commit on openwaldo/waldo main, "
                                                 "so waldo-join won't build it; tell the organizer")
+
+    # The provider details the series' current segment names, which provide() gives join: nothing to ask at startup.
+    def segment_provider(self):
+        try:
+            page = self.page()
+            return (self.sidecar(self.clone(page), page["run"]) or {}).get("provider")
+        except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError):
+            return None  # not announced yet, or not reachable: ask, as without one
 
     # The provider details a segment's sidecar names, a file in the runs repo: who provides a model is the organizer's call.
     def provide(self, clone, run):
@@ -1234,37 +1478,47 @@ class Joiner:
             self.training.clear()
             self.passing = None
         if child.returncode and queued:
-            return f"round {queued[1]}'s " + (f"{queued[2]} submission" if queued[2] else "merge")
+            return f"{self.round_text(run, int(queued[1]))}'s " + (f"{queued[2]} submission" if queued[2] else "merge")
         return ("offline" if offline else "failed") if child.returncode else result
 
     # join's line as a milestone on screen, (kind, text), or None for the log only.
     def milestone(self, line):
-        if match := re.match(r"== Round (\d+) ", line):  # join moved on past the round counted before the pass
-            self.where = re.sub(r" round (\d+)(:.*)?$", lambda at: at[0] if at[1] == match[1] else f" round {match[1]}", self.where)
+        if (match := re.match(r"== Round (\d+) ", line)) and int(match[1]) != self.round:  # join moved on past the round counted before the pass
+            self.round, self.tally = int(match[1]), ""
         if match := re.match(r"== Round (\d+) \([^)]*\), unit (\S+): \S+ trains (\S+) ==", line):
-            self.unit, self.saved = match[2], None
+            self.unit, self.saved, self.along, self.began = match[2], False, "", None
+            self.tally = ""  # others finish while it trains, unseen till the next pass
             self.display(f"training {match[2]}", "▶")
-            return "round", f"round {match[1]}: claimed {match[2]} for {match[3]}"
+            return "round", f"{self.round_text(self.run_name, int(match[1]))}: claimed {match[2]} for {match[3]}"
         if match := re.match(r"\S+ (already trained|did not finish training)", line):
             if match[1] == "already trained":
                 self.display(f"sending {self.unit}")
                 return "round", f"{self.unit} is already trained; submitting it again"
             return "round", f"{self.unit} didn't finish training; resuming it from its last save"
         if re.search(r"checkpoint step \d+ persisted", line):
-            self.saved = time.strftime("%H:%M")
+            self.saved = True  # shown once, at the end of the next status line
             return None
-        # How far the unit's training is, from waldo's step lines; the ETA is left out, it swings with the throttle.
+        # How far the unit's training is, from waldo's step lines. waldo's own ETA swings with the throttle, so this one is
+        # the steps since the unit started or resumed over the time they took.
         if (match := re.match(r"training/\S+\s+running\s+step (\d+)/(\d+)", line)) and self.doing.startswith("training ") and int(match[2]):
-            self.display(f"training {self.unit} {100 * int(match[1]) // int(match[2])}%")
+            step, steps, now = int(match[1]), int(match[2]), time.monotonic()
+            self.began = self.began or (step, now)
+            rate = (step - self.began[0]) / (now - self.began[1]) if now > self.began[1] else 0.0
+            self.along = f"{100 * step // steps:2d}%" + (f" ETA {compact_duration((steps - step) / rate)}" if rate > 0 else "")
+            self.display()
             return None
         if match := re.match(r"== Round (\d+) \([^)]*\): \S+ closes it, one of (\d+) closers ==", line):
             self.display("closing the round", "▶")
-            return "round", f"round {match[1]}: closing it, one of {match[2]} closers"
+            return "round", f"{self.round_text(self.run_name, int(match[1]))}: closing it, one of {match[2]} closers"
         if match := re.match(r"publishing (\S+) to ", line):
             return "round", f"trained {match[1]}; publishing it"
         if match := re.match(r"run (\S+) is complete: (.*)", line):
             return "done", f"segment {match[1]} finished: {match[2]}"
-        if re.match(r"run \S+ stopped: |gate after |round \d+: .* dissents |\S+: no majority of replicas", line):
+        # A segment its gate ends is done, not failed, on a ladder, which rolls on from its last merge; otherwise the organizer decides.
+        if match := re.match(r"run (\S+) stopped: round (\d+)'s gate after (\S+) did not pass in its extra rounds; the last merge is (\S+ \(\w+\))", line):
+            return ("done" if self.laddered else "round"), (f"segment {match[1]} {'done' if self.laddered else 'stopped'} after "
+                                                            f"{self.round_text(match[1], int(match[2]))}, its gate after {match[3]} not met; the last merge is {match[4]}")
+        if re.match(r"run \S+ stopped: |gate after |round \d+: .* dissents |\S+: no majority of replicas|pruned ", line):
             return "round", line
         if re.match(r"(?i)error", line) and "the runs repo did not accept this" not in line and not NETWORK.search(line):
             return "error", f"join: {line}"
@@ -1318,29 +1572,31 @@ class Joiner:
         if reading is None or reading[0] < COLD:
             # A paused GPU reads cold or not at all; held at 0, waldo would wait forever.
             return 0.01 if self.level < 0.01 else None
-        temperature, fan = reading[:2]
-        step, level = self.budget / 10, self.level
-        if temperature > HOT or (platform.system() == "Darwin" and fan):
+        step, level, where = self.budget / 10, self.level, band(reading)
+        if where == "hot":
             level = level / 2 if level / 2 >= step else 0.0
-        elif temperature > WARM:
+        elif where == "warm":
             level = max(0.0, level - step)
         else:
-            level = min(self.budget, max(0.01, level + (step / 2 if temperature < COOL else step / 4)))
+            level = min(self.budget, max(0.01, level + (step / 2 if where == "cold" else step / 4)))
         return level if level >= 0.01 else 0.0  # waldo takes 0.01 to 1, or 0 to pause
 
     # The status line, at most every REPORT seconds and only when it says something new; the first at once.
     def display(self, doing=None, symbol=None):
         self.doing, self.symbol, now = doing or self.doing, symbol or self.symbol, time.monotonic()
-        saved = f"saved {self.saved}" if self.saved and self.doing.startswith("training ") else ""
-        shown = (self.symbol, self.doing, self.where if self.passing else "", f"{self.level:.2f}", saved)
+        training = self.doing.startswith("training ")
+        saved, along, where = "saved" if self.saved and training else "", self.along if training else "", self.position() if self.passing else ""
+        shown = (self.symbol, self.doing, where, along, f"{self.level:.2f}", saved)
         if self.reported is not None and (now - self.reported < REPORT or shown == self.shown):
             return
         self.reported, self.shown = now, shown
+        self.saved = self.saved and not saved
         action, _, rest = self.doing.partition(" ")
-        fields = [(1, rest), (0, self.where if self.passing else ""), (2, saved), (4, f"throttle {self.level:.2f}"),
-                  (3, heat_text(self.reading) if self.reading else ""), (6, f"pass {(now - self.passing) / 60:.0f}m" if self.passing else ""),
-                  (5, f"next check in {self.next_check - now:.0f}s" if self.next_check > now else "")]
-        logged = [fields[1][1], self.doing, *(text for _, text in fields[2:])]
+        # What, then where, then when. Each column keeps its width from line to line: a cold reading is "---" where "47C" would be.
+        fields = [(1, rest), (0, where), (2, along), (5, f"throttle {self.level:.2f}"),
+                  (4, heat_text(self.reading, "---") if self.reading else "", heat_color(self.reading)),
+                  (6, f"next check in {self.next_check - now:.0f}s" if self.next_check > now else ""), (3, saved)]
+        logged = [where, self.doing, *(field[1] for field in fields[2:])]
         screen.status(self.symbol, action, fields, " | ".join(text for text in logged if text))
 
     def rest(self, seconds):
@@ -1359,32 +1615,49 @@ class Joiner:
             machine = "the Mac" if platform.system() == "Darwin" else "this machine"
             say(f"{machine} slept {when(wall - slept)}-{when(wall)} ({span(slept)}); carrying on", "warning")
 
+    # On AC, the Mac stays awake while waldo-join runs and no longer: caffeinate waits for this process to end. A
+    # self-update is the same process, so the environment it carries says one is waiting already.
+    def stay_awake(self):
+        if platform.system() == "Darwin" and os.environ.get("WALDO_JOIN_AWAKE") != str(os.getpid()):
+            subprocess.Popen(["caffeinate", "-s", "-w", str(os.getpid())])
+            os.environ["WALDO_JOIN_AWAKE"] = str(os.getpid())
+
     def power(self):
         if platform.system() != "Darwin":
             return
         battery = "'Battery Power'" in subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True).stdout
         if battery and not self.battery:
-            say("on battery power: caffeinate -s keeps the Mac awake only on AC, so it may sleep; plug it in to keep training", "warning")
+            say("on battery power: waldo-join keeps the Mac awake only on AC, so it may sleep; plug it in to keep training", "warning")
         self.battery = battery
 
     def progress(self, run, plan, records):
         number = max([record["round"] for record in records if isinstance(record.get("round"), int)], default=0)
         trained = sum(record.get("kind") == "waldo-join-submission" and record.get("round") == number for record in records)
         units, replicas = plan.get("units"), str(plan.get("replicas") or 1)
+        if number == 0 and not plan.get("base"):
+            units = {"all": []}  # the bootstrap, as join's Schedule has it: one unit over every unit's data
         total = len(units) * int(replicas) if isinstance(units, dict) and replicas.isdigit() else "?"
-        return f"{Path(run).name} round {number}: {trained}/{total} trained"
+        self.run_name, self.round, self.tally = Path(run).name, number, f"{trained}/{total} trained"
+        self.named_by(run, records)
+        return self.position()
+
+    # The records a run's rounds are named by, as last read: a failing gate's extra rounds show only in its decided merges.
+    def named_by(self, run, records):
+        self.schedules[Path(run).name] = (*self.schedules[Path(run).name][:2], records)
 
     # Shows each round join has decided since this process started, with its loss and the segment's prompts.
     def merges(self, clone, run, plan, records):
+        self.named_by(run, records)
         rounds = {record["round"] for record in records if record.get("kind") == "waldo-join-merge" and number(record.get("round")) is not None}
         seen = self.merged.get(run)
-        fresh = {round_number: decided(records, plan, round_number) for round_number in rounds - (seen or set())}
-        fresh = {round_number: merge for round_number, merge in fresh.items() if merge}
+        fresh = {round_number: agreeing(records, plan, round_number) for round_number in rounds - (seen or set())}
+        fresh = {round_number: agreed for round_number, agreed in fresh.items() if agreed}
         self.merged[run] = (seen or set()) | set(fresh)
         for round_number in sorted(fresh) if seen is not None else []:
-            self.announce(clone, run, round_number, fresh[round_number])
+            self.announce(clone, run, round_number, fresh[round_number][0], fresh[round_number])
 
-    def announce(self, clone, run, round_number, merge):
+    # The losses aren't what closers agree on, so a unit's are the median of the agreeing votes'.
+    def announce(self, clone, run, round_number, merge, agreed=()):
         lists = {key: merge.get(key) if isinstance(merge.get(key), list) else [] for key in ("accepted", "dropped", "evidence")}
         accepted = {(unit.get("unit"), unit.get("identity")) for unit in lists["accepted"] if isinstance(unit, dict)}
         start, end, mine = [], [], []
@@ -1392,11 +1665,17 @@ class Joiner:
             replicas = [replica for replica in unit.get("replicas") if isinstance(replica, dict) and number(replica.get("heldout_loss")) is not None] \
                 if isinstance(unit.get("replicas"), list) else []
             kept = [replica for replica in replicas if (unit.get("unit"), replica.get("identity")) in accepted] or replicas
-            if number(unit.get("start_loss")) is not None and kept:
+            same = [other for vote in agreed or [merge] for other in (vote.get("evidence") if isinstance(vote.get("evidence"), list) else [])
+                    if isinstance(other, dict) and other.get("unit") == unit.get("unit")]
+            measured = {key: [other[key] for other in same if number(other.get(key)) is not None] for key in ("start_loss", "merged_loss")}
+            if all(measured.values()):
+                start.append(statistics.median(measured["start_loss"]))
+                end.append(statistics.median(measured["merged_loss"]))  # the merge's own, on the same held-out records
+            elif number(unit.get("start_loss")) is not None and kept:
                 start.append(unit["start_loss"])
                 end.append(sum(replica["heldout_loss"] for replica in kept) / len(kept))
             mine += [f"{unit.get('unit')} {replica['heldout_loss']:.3f}" for replica in replicas if replica.get("identity") == self.identity]
-        text = f"{Path(run).name} round {round_number} merged: {len(lists['accepted'])} unit(s), {len(lists['dropped'])} dropped"
+        text = f"{Path(run).name} {self.round_text(run, round_number)} merged: {len(lists['accepted'])} unit(s), {len(lists['dropped'])} dropped"
         if start:
             before, after = sum(start) / len(start), sum(end) / len(end)
             text += f"; loss {before:.4g} -> {after:.4g} (" + (f"{(after - before) / before:+.1%})" if before else f"{after - before:+.4g})")
@@ -1469,8 +1748,10 @@ class Joiner:
         level = max(0.01, self.level)
         say(f"preflight: waldo model forecast {following}/run.yaml, at the thermostat's throttle {level:.2f} of {self.budget} ({heat_text(heat())})", "ready")
         with tempfile.TemporaryDirectory() as directory:
-            run_file = Path(directory, "run.yaml")
-            run_file.write_text(self.show(clone, f"{following}/run.yaml") or "")
+            run_file, text = Path(directory, "run.yaml"), self.show(clone, f"{following}/run.yaml") or ""
+            run_file.write_text(text)
+            for name, content in (beside(following, text, lambda path: self.show(clone, path)) or {}).items():
+                Path(directory, name).write_text(content)
             began = time.monotonic()
             forecast = self.run_waldo("model", "forecast", str(run_file), waldo=waldo, env=dict(os.environ, WALDO_GPU_THROTTLE=f"{level:.4f}"))
             outcome = "ok" if forecast.returncode == 0 else f"failed: {forecast.stderr.strip()[-200:]}"
@@ -1499,8 +1780,16 @@ class Joiner:
         self.check()
         public = self.enroll()
         self.configure("gpu.throttle", f"{self.level:.4f}")
+        # Steps alone save too rarely when identities share a GPU (64 steps took alice 55 minutes on code-1); the worker reads this live.
+        self.configure("training.checkpoint-minutes", CHECKPOINT_MINUTES)
+        # waldo deletes the shards a command fetched once it's done, so a closer's every pass on a unit (the base, each
+        # replica, the merge) fetched its slice again; kept, they're re-hashed instead, under the cache's bound (20 GiB),
+        # in one cache the identities share (fetches are atomic), where macOS doesn't clear it as it does $TMPDIR: the
+        # account's own home, since each identity on a machine runs with a HOME of its own.
+        self.configure("lookaside.cache.retain-completed", "true")
+        self.configure("lookaside.cache", str(Path(pwd.getpwuid(os.getuid()).pw_dir) / ".waldo" / "lookaside"))
         current = self.settings(self.config).get("values", {}).get("disclosure.provider")
-        if not (current and Path(current).is_file()):
+        if not (current and Path(current).is_file()) and not self.segment_provider():
             provider = self.settings().get("values", {}).get("disclosure.provider")
             example = self.builds.source / "docs" / "examples" / "eu-gpai-provider.json"
             if not (provider and Path(provider).is_file()) and not (self.args.provider or os.environ.get("WALDO_JOIN_PROVIDER")
@@ -1519,6 +1808,7 @@ class Joiner:
         else:
             threading.Thread(target=self.thermostat, args=(stop,), daemon=True).start()
         say(f"its log, for you or an agent to follow: {screen.log.path}", "setup")
+        self.stay_awake()
         self.power()
         try:
             while not self.guarded(public):
@@ -1610,16 +1900,23 @@ class Joiner:
                     self.rest(self.wait)
                     return False
                 self.provide(clone, where)
+                if edited(lambda *args: subprocess.run(["git", "-C", str(clone), *args], capture_output=True, text=True).stdout, where, "origin/HEAD"):
+                    self.note(f"{where}/run.yaml or a file beside it changed after its rounds began, so join would start it afresh; "
+                              "waldo-join won't join it: tell the organizer to start a new segment instead")
+                    self.display(f"{Path(where).name} was edited; waiting for a new segment", "!")
+                    self.rest(self.wait)
+                    return False
                 records = self.records(clone, where, plan)[0]
                 ends = page.get("ends_after") if where == page["run"] else None
                 if isinstance(ends, int) and decided(records, plan, ends):
                     waiting = [Path(path).stem for path in self.listing(clone, f"series/{page.get('series')}/requests") if path.endswith(".yaml")]
                     waiting = names(name for name in waiting if name not in identity_keys(plan)) or "a newcomer"
-                    self.note(f"{Path(where).name} ends after round {ends}, for {waiting}; waiting for the segment after it")
+                    self.note(f"{Path(where).name} ends after {self.round_text(where, ends)}, for {waiting}; waiting for the segment after it")
                     self.display(f"waiting for the segment after {Path(where).name}, which ended early", "→")
                     self.rest(self.wait)
                     return False
-                self.where = self.progress(where, plan, records)
+                self.progress(where, plan, records)
+                self.laddered = bool(page.get("rung"))
                 self.display(f"joining {Path(where).name}", "▶")
                 self.sync(page, clone, where, plan)
                 result = self.run_pass(page, clone, where)
@@ -1723,7 +2020,7 @@ def self_check():
     if missing:
         sys.exit(f"waldo-join: missing {', '.join(missing)}")
     plan = join_block("join:\n  name: a\n  units:\n    u0:\n      [x/y]\n  closers: 1\n  identities: {alice: ssh-ed25519 AAAA}\n")
-    merge = {"kind": "waldo-join-merge", "round": 0, "identity": "alice", "model_sha256": "a"}
+    merge = {"kind": "waldo-join-merge", "run": "a", "round": 0, "identity": "alice", "model_sha256": "a"}
     claim = {"kind": "waldo-join-claim", "round": 0, "slot": "close-1", "attempt": 1, "identity": "alice"}
     with tempfile.TemporaryDirectory() as directory:
         Log(Path(directory, "check.log")).write(NAMESPACE, "check")

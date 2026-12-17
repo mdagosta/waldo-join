@@ -1,0 +1,9 @@
+{
+  "from": "runs/code-2/rounds/round-0000/merges/<closer>.yaml: each evidence entry's evaluation_set_sha256, by its unit; the baselines' probes scored these",
+  "sha256": {
+    "go": "5d83158adabc2f356ce7f9f11bc59cac2526e8a0bbbe0d2e72471ae550ec272f",
+    "python": "959580ff40b6c03529ae10643a2d11d32e02f0d3c142292f0bff85c5aea149d6",
+    "rust": "2e886ec635c6212880906af731493d2ed51fd68727e3d881a96a61e569aeed63",
+    "typescript": "e12b7eb67e36dd4977b50b8b59ac5802d04d340b69013d31eec18b9e27b157ff"
+  }
+}

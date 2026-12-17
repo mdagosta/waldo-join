@@ -57,15 +57,19 @@ slices make the deltas disagree more.
    languages across every unit. Contributors are shards, not skills.
 2. **Merge replicas first.** Contributors on the same slice are replicas: their deltas mostly agree,
    so averaging them lowers noise without diluting. Dilution happens only across slices: tens of
-   groups, not 500 people. A two-level merge (within a slice, then across) is a relay and plan
-   change, not a waldo one.
+   groups, not 500 people. Join's flat mean already behaves this way (plans/dealing-at-500.md): a
+   two-level merge changes only how slices are weighted and how closing's work is spread, and
+   join's replicas are copies it verifies, so units sharing a slice need disjoint shares of it.
 3. **Outer momentum** (above): whatever all slices agree on accumulates over rounds. The DiLoCo paper
    reports it holding up with non-i.i.d. worker shards, converging somewhat slower; worth checking
    against the paper before leaning on it.
 4. **Rotate slices across rounds.** A group on Go-heavy data this round gets Rust-heavy next, so
-   over rounds every group's data is mixed even when a round's isn't.
-5. **Shorter rounds.** Fewer inner steps, less drift between slices before each merge, more syncs
-   (arm C's half-length rounds in the outer-step plan test this at six units).
+   over rounds every group's data is mixed even when a round's isn't. In join there's nothing to
+   rotate within a segment, since every unit starts each round from the merge
+   (plans/dealing-at-500.md); what can rotate is which slices a segment covers.
+5. **Shorter rounds.** Fewer inner steps, less drift between slices before each merge, more syncs.
+   `make drift` argues against it (2026-12-14): a 170-step unit is worse than a 341-step one, since
+   the loss is the restart, not drift. So arm C is a lower inner lr instead.
 
 ## The experiment: retention against the number of slices
 
@@ -84,15 +88,72 @@ hand, scored with the yardstick. One GPU, after code-5 ends.
   learning. If it stays flat, adding slices only averages out, and that's the dilution 500 would hit.
   The gap between the two pools is what skew costs.
 - **Then, if dilution shows:** the same pool merged two-level (replicas first: train some slices
-  twice with different seeds) and, in rounds, with momentum.
+  twice with different seeds) and, in rounds, with momentum. A plain two-level mean equals the flat
+  one (plans/dealing-at-500.md), so it's the weighting that would differ.
 
 Who: waldo-dev writes the unit composes (from join's own, `mergeCompose` and the unit compose in a
 closer's work dir) and a slicing script for the two pools; the Mac trains, merges and scores.
 
+### As built (2026-12-13): `make slices`, tools/slices.py
+
+Six changes from the design above, agreed with the Mac and the user:
+- **Sizes 4, 8 and 12, not 3, 6 and 12.** Three language-heavy slices can't cover four languages,
+  and the yardstick averages all four. A subset of 4 takes one slice of each language.
+- **Several subsets a size:** three disjoint subsets of 4, the three pairs of them at 8, all 12, so
+  the spread at a size can be set against seed noise (about 0.01, outer-step-experiment.md).
+- **Read the curve, not 12 against 6.** More slices is more tokens too, so the question is whether
+  the drop keeps growing with size or flattens. The units alone are size 1 on the same table.
+  That row will sit above the base. Every unit jumps away from its base when it restarts AdamW and
+  the lr's warmup, and climbs back only part of the way (`make drift`, 2026-12-14, in the outer-step
+  plan). The merge cancels most of the jump, so only the merges' rows say whether slicing helps.
+- **A slice may be mostly one repo**, as a contributor's own would be: rust-1 is rust-lang/rust
+  alone, go-1 90% kubernetes. The subsets of 4 are rotated, so each language's largest-repo slice
+  sits in a different one and their spread is noise, not one subset of giants. The units' own
+  scores show what a one-repo slice does alone.
+- **The outer step at 1.33** comes along (minutes a merge) and should match the plain mean, as in
+  the sweep: one round has no momentum.
+- **The mixed pool reuses code-5's six round-0 units** and trains six more on the same repos at
+  another seed: half a pool's GPU. A unit trains 11M of its slice's ~100M tokens, so the pairs see
+  mostly different records, but from 8 up every mixed subset has some pairs on the same repos,
+  a little like replicas (lever 2). The language pool has no such overlap.
+
+The pools, dealt from code/permissive's manifest and committed (plans/many-slices/pools.json):
+
+| slice | tokens | largest repo | repos |
+|---|---:|---:|---:|
+| go-1, go-2, go-3 | 62.8M each | 90%, 58%, 29% | 7, 11, 12 |
+| python-1, -2, -3 | 47.8M each | 54%, 34%, 30% | 11, 13, 13 |
+| rust-1, -2, -3 | 43.9M, 35.0M, 35.1M | 100%, 38%, 34% | 1, 8, 6 |
+| typescript-1, -2, -3 | 58.6M each | 65%, 29%, 20% | 15, 17, 18 |
+| mix-1 to mix-6 (code-5's), mix-1b to mix-6b | v2's six units' repos | | |
+
+Every slice holds more than the 11M a unit trains, so no unit repeats records. A unit's compose is
+join's own `unitCompose` (checked equal, seeds and all, against join-diloco's on code-5's run file),
+from code-4's final merge; a merge's is `mergeCompose`'s, weighted by tokens. 18 units to train
+(12 language, 6 mixed), 28 merges, a yardstick on each merge and each of the 24 units.
+
+On the Mac, with `WALDO` the --waldo build (a26c4e4 or later, for the outer step) and `WALDO_CONFIG`
+the baseline's home:
+```
+make slices-composes SWEEP=~/.waldo/baseline/sweep/<any sweep compose>  # names the base and code-5's units
+make slices-train POOL=language   # ~10 h; then POOL=mixed (~5 h)
+make slices-merge                 # every subset whose units are trained
+make slices-score
+make slices-table
+```
+Each skips what's done (`~/.waldo/baseline/slices/done`), so a pass cut short goes on with the same
+command. A unit cut short mid-training: `$WALDO model continue <name>`, or `model rm` it, then train.
+
 ## Steps
 
-- [ ] The units' own yardstick (code-5's six round-0 units alone): cancel or don't generalize.
-- [ ] code-5 rounds 1-3 scored: the control for diloco-1.
-- [ ] The pools' composes and slicing (waldo-dev).
-- [ ] Train both pools; merge at 3, 6, 12; yardstick.
-- [ ] Decide the levers the relay needs (slicing rules, two-level merges, rotation) from the curve.
+- [x] The units' own yardstick (code-5's six round-0 units alone, 2026-12-13): each worse than its base, the
+  mean better than all. `make drift` (2026-12-14) says that's the restart, not drift.
+- [x] code-5 rounds 1-3 scored (2026-12-14): diloco-1 ahead by 0.108.
+- [x] The pools' composes and slicing (waldo-dev, 2026-12-13): `make slices`, "As built".
+- [x] Train both pools; merge at 4, 8, 12; yardstick (the Mac, 2026-12-15; plans/slices-results.md).
+  Mixed merges well, with less and less from more units; balanced language-heavy slices stay above
+  the base (3.210 at 12).
+- [x] Decide the levers the relay needs (plans/dealing-at-500.md, "What the pools say"): deal
+  mixed, weight by tokens, and no shares or second level yet. Closing's cost is scoring.
+- [ ] If diloco-2's lower inner lr wins, try it on the language pool, to see whether skewed units
+  then merge closer to mixed ones.

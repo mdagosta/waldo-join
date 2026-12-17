@@ -3,7 +3,8 @@
 # requires-python = ">=3.11"
 # dependencies = ["pyjwt[crypto]==2.10.1", "pyyaml==6.0.2"]
 # ///
-# Takes signed waldo join records over HTTP and commits them to a runs repo in batches; serves segments and packages (ADRs 0001-0003).
+# Takes signed waldo join records over HTTP and commits them to a runs repo in batches; serves segments and packages, and rolls them
+# (ADRs 0001-0004, 0006).
 
 import argparse
 import base64
@@ -25,6 +26,7 @@ import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import yaml
 
@@ -241,14 +243,15 @@ def check(read_text, path, record_text, signature):
     return None, f"{run} round {int(round_number)}: {kind[:-1]} {name} by {identity}"
 
 
-# A rolled run file must read back as the last one with only its name, base and identities changed.
-def rebuilt(old, new, name, base, identities=None):
+# A rolled run file must read back as the last one with only its name, base, identities, merge and rounds changed.
+def rebuilt(old, new, name, base, identities=None, merge=None, rounds=None):
     try:
         original, written = yaml.load(old, Loader=Unique), yaml.load(new, Loader=Unique)
     except yaml.YAMLError as error:
         raise ValueError(f"the run file doesn't read as YAML: {error}") from None
     original["join"].update(name=name, base=base, **({} if identities is None else {"identities": {
-        identity: {"key": key} for identity, key in identities.items()}}))
+        identity: {"key": key} for identity, key in identities.items()}}), **({} if merge is None else {"merge": merge}),
+        **({} if rounds is None else {"rounds": rounds}))
     if written != original:
         raise ValueError("the new run file doesn't read back as the last one renamed and rebased")
 
@@ -273,6 +276,31 @@ def sign_off(identity, signoffs):
     return None
 
 
+# The terminal as it was, and each whole line in the relay's log too, with a time, as waldo-join's log has them.
+# Each thread's line is its own until it ends: print() writes its text and its "\n" apart.
+class Tee:
+    def __init__(self, stream, log):
+        self.stream, self.log, self.partial, self.lock = stream, log, threading.local(), threading.Lock()
+
+    def write(self, text):
+        with self.lock:
+            self.stream.write(text)
+        *lines, self.partial.text = (getattr(self.partial, "text", "") + text).split("\n")
+        for line in lines:
+            self.log.write("relay", line.removeprefix("relay: "))
+        return len(text)
+
+    def flush(self):
+        self.stream.flush()
+
+
+def decimal_bytes(size):
+    value, unit = float(size), 0
+    while value >= 1000 and unit < 4:
+        value, unit = value / 1000, unit + 1
+    return f"{size} B" if unit == 0 else f"{value:.1f} {('kB', 'MB', 'GB', 'TB')[unit - 1]}"
+
+
 class Directory:
     def __init__(self, root):
         self.root = root
@@ -295,7 +323,7 @@ class Relay:
                  head=main_head):
         self.clone, self.committer, self.interval, self.now, self.head = clone, committer, interval, now, head
         self.public, self.packages, self.max_package = public.rstrip("/"), packages, max_package
-        self.lock = threading.Lock()
+        self.lock, self.pruned = threading.Lock(), {}  # each segment's (tree and state, files pruning may delete, files kept)
         self.db = sqlite3.connect(database, check_same_thread=False, isolation_level=None)
         self.db.execute("CREATE TABLE IF NOT EXISTS queue (path TEXT PRIMARY KEY, record TEXT, signature TEXT, message TEXT, signoff TEXT)")
         self.db.execute("CREATE TABLE IF NOT EXISTS segments (series TEXT, number INTEGER, run TEXT, state TEXT, PRIMARY KEY (series, number))")
@@ -303,6 +331,7 @@ class Relay:
             self.db.execute("ALTER TABLE segments ADD COLUMN ends_after INTEGER")
         self.db.execute("CREATE TABLE IF NOT EXISTS series (series TEXT PRIMARY KEY, organizer TEXT, version INTEGER)")
         self.committed, self.rolled, self.rush, self.said, self.checked, self.seen = 0.0, 0.0, RUSH, {}, {}, None
+        self.ended, self.edits = set(), {}  # runs marked ended, or found so; each run's (tip, edited at it)
 
     def segments(self, series):
         rows = self.db.execute("SELECT run, state, ends_after FROM segments WHERE series = ? ORDER BY number", (series,)).fetchall()
@@ -318,9 +347,10 @@ class Relay:
         if not current:
             return None
         repo = re.sub(r"://[^/@]*@", "://", self.clone.url.removesuffix(".git") if "://" in self.clone.url else self.clone.url)
+        rung, spent = waldo_join().place(self.clone.text(f"{current['run']}/waldo-join.yaml"))
         return {"series": series, "repo": repo, "relay": self.public, "packages": f"{self.public}/packages",
                 "run": current["run"], "state": current["state"], "next": following, "ends_after": current["ends_after"],
-                "requests": f"{self.public}/requests", "protocol": waldo_join().PROTOCOL}
+                "requests": f"{self.public}/requests", "protocol": waldo_join().PROTOCOL, "rung": rung, "spent": spent}
 
     def announce(self, series, run):
         if not SERIES.fullmatch(series) or not RUN_DIR.fullmatch(run):
@@ -349,10 +379,54 @@ class Relay:
             if not row:
                 raise ValueError(f"no series {series}")
             self.clone.fetch()
+            series_plan, why = self.series_plan(series)
+            if why and self.clone.text(f"series/{series}.yaml") is not None:
+                raise ValueError(f"series/{series}.yaml doesn't check: {why}; next waits for a plan that does, which may have a ladder")
+            if series_plan and series_plan.get("ladder"):
+                raise ValueError(f"series/{series}.yaml has a ladder, so the relay rolls it; its page says why it hasn't")
         last = row[0]
         match = RECORD.fullmatch(merge_path)
         if not match or f"runs/{match[1]}" != last or match[3] != "merges":
             raise ValueError(f"--from names a merge record of {series}'s last segment, {last}/rounds/round-NNNN/merges/<identity>.yaml")
+        return self.written(last, merge_path, int(match[2]), waldo, name or waldo_join().next_name(last.removeprefix("runs/")))
+
+    # An experiment's arm: the first of series' segments, or one more, from a decided merge of any segment, with the plan's
+    # merge (join's `merge`, a flow mapping) set if given; arms that differ only in how they merge start from one model.
+    def branch(self, series, merge_path, waldo, name, merge=None, rounds=None):
+        match = RECORD.fullmatch(merge_path)
+        if not match or match[3] != "merges":
+            raise ValueError("--from names a merge record, runs/<run>/rounds/round-NNNN/merges/<identity>.yaml")
+        if rounds is not None:
+            try:
+                rounds = yaml.load(rounds, Loader=Unique)
+            except yaml.YAMLError:
+                rounds = None
+            if not isinstance(rounds, dict) or not rounds or not set(rounds) <= {"pretrain", "tokens_per_round"} \
+                    or any(isinstance(value, bool) or not isinstance(value, int) or value <= 0 for value in rounds.values()):
+                raise ValueError("--rounds names {pretrain: <rounds>, tokens_per_round: <tokens>}, either or both, each above 0")
+        if merge is not None:
+            try:
+                merge = yaml.load(merge, Loader=Unique)
+            except yaml.YAMLError:
+                merge = None
+            if not isinstance(merge, dict) or not {"method", "momentum", "learning_rate"} <= set(merge) <= {"method", "momentum", "learning_rate", "across_segments"} \
+                    or merge["method"] != "diloco-nesterov-f32-v1" or not isinstance(merge.get("across_segments", False), bool) \
+                    or any(isinstance(merge[key], bool) or not isinstance(merge[key], (int, float)) for key in ("momentum", "learning_rate")) \
+                    or not (0 <= merge["momentum"] < 1 and 0 < merge["learning_rate"] <= 2):
+                raise ValueError("--merge names {method: diloco-nesterov-f32-v1, momentum: <0 to below 1>, learning_rate: <above 0 to 2>}, "
+                                 "and across_segments: true to carry momentum into the arm's first round")
+        with self.lock:
+            self.clone.fetch()
+            plan, _ = self.series_plan(series)
+            if plan and plan.get("ladder"):
+                raise ValueError(f"series/{series}.yaml has a ladder, so the relay rolls it; branch into another series")
+            if self.clone.text(f"runs/{name}/run.yaml") is not None:
+                raise ValueError(f"runs/{name} is in the runs repo already")
+        return self.written(f"runs/{match[1]}", merge_path, int(match[2]), waldo, name, merge, rounds)
+
+    # The segment after last, from its decided merge at merge_path: renamed, rebased, and its merge step and rounds set if
+    # given (the rounds over the last segment's).
+    def written(self, last, merge_path, round_number, waldo, name, step=None, rounds=None):
         record, signature = self.clone.text(merge_path), self.clone.text(merge_path + ".sig")
         refusal, _ = check(self.clone.text, merge_path, record or "", signature or "")
         if record is None or refusal:
@@ -360,19 +434,16 @@ class Relay:
         merge, joiner = json.loads(record), waldo_join()
         plan_text = self.clone.text(f"{last}/run.yaml")
         plan = run_plan_block(plan_text)
-        round_dir = os.path.dirname(os.path.dirname(merge_path))
-        records = []
-        for path in self.clone.git("ls-tree", "-r", "--name-only", f"origin/{self.clone.branch}", "--", round_dir + "/").split("\n"):
-            text = self.clone.text(path) if path.endswith(".yaml") else None
-            if text is not None and not check(self.clone.text, path, text, self.clone.text(path + ".sig") or "")[0]:
-                records.append(json.loads(text))
-        chosen, voted = joiner.decided(records, plan, int(match[2])), joiner.votes(records, plan, int(match[2]))[0]
+        records = self.records(last)
+        chosen, voted = joiner.decided(records, plan, round_number), joiner.votes(records, plan, round_number)[0]
         if not chosen or merge not in voted or joiner.decision(chosen) != joiner.decision(merge):
-            raise ValueError(f"{merge_path} isn't the merge round {int(match[2])} decided: a quorum of its closers agreeing")
+            raise ValueError(f"{merge_path} isn't the merge round {round_number} decided: a quorum of its closers agreeing")
+        latest = joiner.last_decided(records, plan)
+        if round_number != latest:  # the relay prunes what came before it, and join hasn't decided what comes after
+            raise ValueError(f"round {round_number} isn't round {latest}, the last decided; next builds on its merge")
         base = joiner.pinned_base(merge)
         if not base:
             raise ValueError(f"{merge_path} has no model, url, sha256 and files to pin")
-        name = name or joiner.next_name(last.removeprefix("runs/"))
         if not SERIES.fullmatch(name):
             raise ValueError(f"{name} isn't a run name; give one with --name")
         try:
@@ -389,9 +460,40 @@ class Relay:
         if read["waldo"] != waldo or read["prompts"] != [prompt for prompt in prompts if prompt] \
                 or read["mode"] != kept.get("mode", "chat") or read["provider"] != kept.get("provider"):
             raise ValueError("waldo-join wouldn't read the new waldo-join.yaml as written")
-        text = joiner.roll(plan_text, name, base, None, f"{name}: written by relay.py next from {merge_path}")
-        rebuilt(plan_text, text, name, base)
-        return f"runs/{name}", text, sidecar, was
+        files = joiner.beside(last, plan_text, self.clone.text)
+        if files is None:
+            raise ValueError(f"{last}/run.yaml names a file that isn't beside it")
+        if rounds is not None:
+            rounds = {**(yaml.load(plan_text, Loader=Unique)["join"].get("rounds") or {}), **rounds}
+        text = joiner.roll(plan_text, name, base, None, f"{name}: written by relay.py {'branch' if step or rounds else 'next'} from {merge_path}",
+                           step, rounds)
+        rebuilt(plan_text, text, name, base, merge=step, rounds=rounds)
+        return f"runs/{name}", text, sidecar, was, files
+
+    # A laddered series' first segment, from its first rung's template, for the organizer to sign (ADR 0006).
+    def start(self, series, name, identities, head):
+        joiner = waldo_join()
+        with self.lock:
+            self.clone.fetch()
+            plan, why = self.series_plan(series)
+            if not plan:
+                raise ValueError(why)
+            if not plan.get("ladder"):
+                raise ValueError(f"series/{series}.yaml has no ladder; write its first segment by hand")
+            if not SERIES.fullmatch(name):
+                raise ValueError(f"{name} isn't a run name")
+            if self.clone.text(f"runs/{name}/run.yaml") is not None:
+                raise ValueError(f"runs/{name} is in the runs repo already")
+            step = plan["ladder"][0]
+            template, files = joiner.rung_files(step, self.clone.text)
+            admitted = {identity: request["key"] for identity, request in self.requests(series).items()
+                        if identity not in (plan.get("drop") or []) and joiner.admitted(plan, request["key"])}
+        identities = {**identities, **{identity: key for identity, key in admitted.items() if identity not in identities}}
+        text = joiner.roll(template, name, None, identities, f"{name}: written by relay.py start from rung {step['rung']} of series/{series}.yaml")
+        kept = {key: plan[key] for key in ("mode", "provider") if plan.get(key) and plan.get(key) != "chat"}
+        waldo = head if plan.get("waldo", "main") == "main" else plan["waldo"]
+        sidecar = joiner.sidecar_text(name, waldo, plan.get("prompts") or [], kept, (step["rung"], 0))
+        return f"runs/{name}", text, sidecar, {f"runs/{name}/{file}": content for file, content in files.items()}
 
     def series_plan(self, series):
         text = self.clone.text(f"series/{series}.yaml")
@@ -479,6 +581,7 @@ class Relay:
     def rolls(self):
         with self.lock:
             self.clone.fetch()
+            self.mark_ended()  # before the tip check: finish changes only the state
             tip, failed = self.clone.git("rev-parse", f"origin/{self.clone.branch}"), False
             if tip == self.seen:
                 return
@@ -490,7 +593,79 @@ class Relay:
                 except Exception as error:
                     failed = True
                     self.say(series, f"didn't roll: {error}")
+            self.prune()
             self.seen = None if failed else tip
+
+    # A segment finished in every series it's in has ended, however many rounds it began: ended.yaml beside its run file
+    # says so to join, which then prunes all of it but the merge a later segment starts from.
+    def mark_ended(self):
+        runs, ended = [run for (run,) in self.db.execute("SELECT run FROM segments GROUP BY run HAVING min(state = 'finished') = 1")], waldo_join().ENDED
+        files = {f"{run}/{ended}": json.dumps({"kind": "waldo-join-ended", "run": run.removeprefix("runs/")}) + "\n" for run in runs
+                 if run not in self.ended and self.clone.text(f"{run}/run.yaml") is not None and self.clone.text(f"{run}/{ended}") is None}
+        if files:
+            names = [path.split("/")[1] for path in files]
+            self.committer.commit(files, f"waldo-join: {len(names)} segment{'s' * (len(names) != 1)} ended\n\n" + "\n".join(names))
+            self.clone.fetch()
+        self.ended.update(runs)
+
+    # As join prunes each identity's copies: a package only rounds before a segment's last decided one name, and once
+    # the segment is finished, all but the merge it ended on. A file no record names, an upload ahead of its record, stays, and
+    # so does every segment's base, announced or not: one pushed ahead of its announcement builds on it. A segment is read
+    # again only once its directory or its state changes.
+    def prune(self):
+        if not self.packages:
+            return
+        joiner, stale, kept = waldo_join(), {}, set()
+        segments = {}  # a run's every row: one announced in two series is pruned as each has it, and what either keeps stays
+        for series, run, state in self.db.execute("SELECT series, run, state FROM segments").fetchall():
+            segments.setdefault(run, []).append((series, state))
+        for line in self.clone.git("ls-tree", f"origin/{self.clone.branch}", "--", "runs/").split("\n"):
+            listed, _, run = line.partition("\t")
+            if not run:
+                continue
+            rows = tuple(segments.get(run) or [(None, None)])
+            key = (listed.split()[-1], rows)
+            if self.pruned.get(run, (None,))[0] != key:
+                found = [self.package_files(joiner, run, series, state) for series, state in rows]
+                self.pruned[run] = (key, {digest: series for gone, _ in found for digest, series in gone.items()}, set().union(*(keep for _, keep in found)))
+            stale.update(self.pruned[run][1])
+            kept.update(self.pruned[run][2])
+        freed = {}
+        for digest, series in stale.items():
+            path = os.path.join(self.packages.root, digest)
+            if digest in kept or not os.path.exists(path):
+                continue
+            size = os.path.getsize(path)
+            os.remove(path)
+            count, total = freed.get(series, (0, 0))
+            freed[series] = (count + 1, total + size)
+        for series, (count, total) in sorted(freed.items()):
+            print(f"{series}: pruned {count} package file(s), {decimal_bytes(total)}", file=sys.stderr)
+
+    # A segment's package files: those pruning may delete, each with its series, and those it keeps: its base, and once
+    # it's announced, what its rounds still need.
+    def package_files(self, joiner, run, series, state):
+        text, stale, kept = self.clone.text(f"{run}/run.yaml") or "", {}, set()
+        block = joiner.join_block(text)
+        base = block.get("base") if isinstance(block.get("base"), dict) else {}
+        if isinstance(base.get("files"), dict):
+            kept.update(digest for digest in base["files"].values() if isinstance(digest, str))
+        if state is None:
+            return stale, kept
+        records = self.records(run)
+        last = joiner.last_decided(records, block)
+        end = joiner.segment_end(text, records) if state == "finished" else None
+        final = end[1] if end else joiner.decided(records, block, last) if last is not None else None
+        for record in records:
+            digests = [digest for digest in (record.get("files") or {}).values() if isinstance(digest, str) and SHA256.fullmatch(digest)] \
+                if isinstance(record.get("files"), dict) else []
+            round_number = joiner.number(record.get("round"))
+            done = last is not None and round_number is not None and round_number < last
+            if record is not final and (done or state == "finished" and last is not None):
+                stale.update((digest, series) for digest in digests)
+            else:
+                kept.update(digests)
+        return stale, kept
 
     def roll(self, series, head=None):
         joiner = waldo_join()
@@ -501,10 +676,12 @@ class Relay:
         if not plan or plan.get("paused") or not current or current["state"] == "finished" or following:
             return None
         last, tip = current["run"], self.clone.git("rev-parse", f"origin/{self.clone.branch}")
+        if self.edited(last):
+            return self.say(series, f"not rolling: {last}/run.yaml or a file beside it changed after its rounds began; start a new segment instead")
         text, records, requests = self.clone.text(f"{last}/run.yaml") or "", self.records(last), self.requests(series)
         block = joiner.join_block(text)
-        end = joiner.segment_end(text, records)
-        if end and end[2]:
+        end, ladder = joiner.segment_end(text, records), plan.get("ladder")
+        if end and end[2] and not ladder:
             return self.say(series, f"{last} stopped: round {end[0]}'s gate didn't pass; not rolling it")
         if current["ends_after"] is None and joiner.newcomers(plan, requests, block):
             flight = max([record["round"] for record in records if joiner.number(record.get("round")) is not None], default=0)
@@ -514,35 +691,56 @@ class Relay:
         ending = end[0] if end else current["ends_after"]
         if ending is None:
             return None
+        old_sidecar = self.clone.text(f"{last}/waldo-join.yaml")
+        if ladder and joiner.decided(records, block, ending):
+            status, step, spent, why = joiner.ladder_step(plan, old_sidecar, end, ending)
+            if status == "done":
+                self.db.execute("UPDATE segments SET state = 'finished' WHERE series = ? AND run = ?", (series, last))
+                return self.say(series, f"{last} passed rung {step['rung']}, the last; the series is done")
+            if status == "spent":
+                return self.say(series, f"{last}: rung {step['rung']} spent {spent} of its {step['rounds']} rounds without passing; waiting for a new plan")
+            if not why:
+                try:
+                    joiner.rung_files(step, self.clone.text)
+                except ValueError as error:
+                    why = str(error)
+            if why:
+                return self.say(series, f"not rolling {last}: {why}")
         waldo = head if plan.get("waldo", "main") == "main" else plan["waldo"]
         if not waldo:
             raise RuntimeError("can't read waldo main's head")
-        written = joiner.rolled(last, text, self.clone.text(f"{last}/waldo-join.yaml"), records, plan, requests, ending, waldo)
+        written = joiner.rolled(last, text, old_sidecar, records, plan, requests, ending, waldo, read=self.clone.text)
         if not written and current["ends_after"] is not None and joiner.decided(records, block, current["ends_after"]):
             self.db.execute("UPDATE segments SET ends_after = NULL WHERE series = ? AND run = ?", (series, last))
             return self.say(series, f"{last} can't end after round {ending} after all; it runs on")
         if not written:
             return None
-        run, run_text, sidecar, path, coming, intended = written
+        run, run_text, sidecar, path, coming, intended, files, source = written
         there = self.clone.text(f"{run}/run.yaml")
         if there is not None and not there.startswith(f"# {intended['name']}: rolled by the relay from {last}/"):
             return self.say(series, f"{run} is in the runs repo already; not rolling over it")
         if there is None:
-            rebuilt(text, run_text, **intended)
-            self.commit_roll(series, last, run, run_text, sidecar, path, coming, ending, end, tip)
+            rebuilt(source, run_text, **intended)
+            self.commit_roll(series, last, run, run_text, sidecar, path, coming, ending, end, tip, files, plan, old_sidecar)
         number = self.db.execute("SELECT count(*) FROM segments WHERE series = ?", (series,)).fetchone()[0]
         self.db.execute("INSERT INTO segments (series, number, run, state) VALUES (?, ?, ?, 'open')", (series, number + 1, run))
         self.db.execute("UPDATE segments SET state = 'finished' WHERE series = ? AND run = ?", (series, last))
         self.say(series, f"rolled {last} into {run}" if there is None else f"{run}, rolled before the relay stopped, is announced")
         return run
 
-    def commit_roll(self, series, last, run, run_text, sidecar, path, coming, ending, end, tip):
+    def commit_roll(self, series, last, run, run_text, sidecar, path, coming, ending, end, tip, files=None, plan=None, old_sidecar=None):
         joiner, early = waldo_join(), "" if end and end[0] == ending else f"; ended early, after round {ending}, for " + ", ".join(coming)
+        rung, spent = joiner.place(sidecar)
+        was = joiner.place(old_sidecar)[0]
+        planned = self.clone.git("log", "-1", "--format=%H", tip, "--", f"series/{series}.yaml")
+        budget = next((step["rounds"] for step in (plan or {}).get("ladder") or [] if step["rung"] == rung), None)
+        climbed = "" if not rung else f"The rung: {rung}, after {was}'s gate passed.\n" if rung != was else \
+            f"The rung: {rung} again, {spent} of its {budget} rounds spent.\n"
         message = (f"{run.split('/')[-1]}: rolled from {last.split('/')[-1]}, round {ending}" + (f"; {joiner.names(coming)} joined" if coming else "")
                    + "\n\n" + (f"Ended early, after round {ending}, for {joiner.names(coming)}.\n" if early else "")
-                   + f"The plan: series/{series}.yaml at {tip[:12]}.\nThe base: {path}, the merge round {ending} decided.\n"
+                   + f"The plan: series/{series}.yaml at {planned[:12]}.\nThe base: {path}, the merge round {ending} decided.\n" + climbed
                    + "".join(f"Admitted: {identity}, series/{series}/requests/{identity}.yaml\n" for identity in coming))
-        self.committer.commit({f"{run}/run.yaml": run_text, f"{run}/waldo-join.yaml": sidecar}, message, parent=tip)
+        self.committer.commit({f"{run}/run.yaml": run_text, f"{run}/waldo-join.yaml": sidecar, **(files or {})}, message, parent=tip)
         print(f"{series}: rolling {last} into {run}{early}", file=sys.stderr)
 
     def authorize(self, sha256, size, run, identity, signature):
@@ -577,6 +775,8 @@ class Relay:
             ends = self.db.execute("SELECT max(ends_after) FROM segments WHERE run = ?", (run,)).fetchone()[0]
             if ends is not None and int(RECORD.fullmatch(path)[2]) > ends:  # from a waldo-join too old to read the mark
                 return 422, {"error": f"{run} ends after round {ends}, for a newcomer; update waldo-join"}
+            if self.edited(run):
+                return 422, {"error": f"{run}/run.yaml or a file beside it changed after its rounds began; start a new segment instead"}
             identity = json.loads(record).get("identity")
             signoff = sign_off(identity, signoffs)
             if not signoff:
@@ -601,6 +801,13 @@ class Relay:
                 if self.queued(path):
                     self.flush()
         return 409, {"error": f"taken: {path}"}
+
+    # Whether a segment's run file or a file beside it changed once its rounds began, at the tip last fetched.
+    def edited(self, run):
+        tip = self.clone.git("rev-parse", f"origin/{self.clone.branch}")
+        if self.edits.get(run, (None,))[0] != tip:
+            self.edits[run] = (tip, waldo_join().edited(self.clone.git, run, tip))
+        return self.edits[run][1]
 
     def queued(self, path):
         return self.db.execute("SELECT record, signature FROM queue WHERE path = ?", (path,)).fetchone()
@@ -645,6 +852,7 @@ class Relay:
             attest = f"Each record is signed by its identity; the relay checked the signatures against the run files at {checked}.\n"
             made = self.committer.commit(files, subject(paths) + "\n\n" + "\n".join(messages) + "\n\n" + attest + "\n" + trailers)
             self.committed = self.now()
+            print(f"committed {len(paths)} record(s): {' '.join(paths)}", file=sys.stderr)
             self.clone.fetch()
         self.db.execute("DELETE FROM queue")
         return made
@@ -670,12 +878,18 @@ class Handler(BaseHTTPRequestHandler):
     timeout = 30
 
     def reply(self, status, body):
+        self.refusal = body.get("error") if status >= 400 else None
         data = json.dumps(body).encode() + b"\n"
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
+
+    # The request's status line, and a refusal's reason beside it.
+    def log_request(self, code="-", size="-"):
+        why, self.refusal = getattr(self, "refusal", None), None
+        self.log_message('"%s" %s %s%s', self.requestline, getattr(code, "value", code), size, f": {why}" if why else "")
 
     def unavailable(self, error):
         print(f"503 {self.command} {self.path}: {error}", file=sys.stderr)
@@ -767,22 +981,58 @@ def write_next(args, organizer):
         sys.exit(f"relay: can't read main's head from {args.waldo_repo}")
     try:
         merge = os.path.relpath(os.path.abspath(args.merge), os.path.abspath(args.to)) if os.path.exists(args.merge) else args.merge
-        run, text, sidecar, was = organizer.following(args.series, merge, head, args.name)
+        run, text, sidecar, was, files = organizer.branch(args.series, merge, head, args.name, args.step, args.rounds) if args.command == "branch" \
+            else organizer.following(args.series, merge, head, args.name)
     except ValueError as error:
         sys.exit(f"relay: {error}")
     directory = os.path.join(args.to, run)
     if os.path.exists(directory):
         sys.exit(f"relay: {directory} is already there")
     os.makedirs(directory)
-    for name, content in (("run.yaml", text), ("waldo-join.yaml", sidecar)):
+    written = {"run.yaml": text, "waldo-join.yaml": sidecar, **files}
+    for name, content in written.items():
         with open(os.path.join(directory, name), "w") as file:
             file.write(content)
     moved = "as before" if was and head.startswith(was) else f"was {(was or 'none')[:7]}"
     planned = organizer.clone.text(f"series/{args.series}.yaml") is not None  # a planned series' readers want it signed (ADR 0004)
-    print(f"wrote {directory}/run.yaml and waldo-join.yaml (waldo {head[:7]}, main's head; {moved}); "
-          "review them, add the newcomers' keys, then:\n"
-          + (f"  ssh-keygen -Y sign -f <organizer key> -n waldo-join-series {run}/run.yaml {run}/waldo-join.yaml\n" if planned else "")
+    print(f"wrote {directory}/{', '.join(written)} (waldo {head[:7]}, main's head; {moved}); "
+          "review them, add the newcomers' keys, then" + (", with any file you add, sign every one" if planned else "") + ":\n"
+          + (f"  ssh-keygen -Y sign -f <organizer key> -n waldo-join-series {' '.join(f'{run}/{name}' for name in written)}\n" if planned else "")
           + f"  git add {run} && git commit -s -m '{run}' && git push\n  ./relay.py announce {args.series} {run}")
+
+
+def write_start(args, organizer):
+    head, joiner = main_head(args.waldo_repo), waldo_join()
+    if not head:
+        sys.exit(f"relay: can't read main's head from {args.waldo_repo}")
+    identities = {}
+    for given in args.identity:
+        name, _, path = given.partition("=")
+        try:
+            with open(os.path.expanduser(path)) as file:
+                identities[name] = " ".join(file.read().split()[:2])
+        except OSError as error:
+            sys.exit(f"relay: --identity {given}: {error}")
+        if not joiner.IDENTITY.fullmatch(name) or not joiner.KEY.fullmatch(identities[name]):
+            sys.exit(f"relay: --identity {given}: give a name and its public key file, name=path/key.pub")
+    try:
+        run, text, sidecar, files = organizer.start(args.series, args.name or f"{args.series}-1", identities, head)
+    except ValueError as error:
+        sys.exit(f"relay: {error}")
+    directory = os.path.join(args.to, run)
+    if os.path.exists(directory):
+        sys.exit(f"relay: {directory} is already there")
+    written = {f"{run}/run.yaml": text, f"{run}/waldo-join.yaml": sidecar, **files}
+    for path, content in written.items():
+        os.makedirs(os.path.dirname(os.path.join(args.to, path)), exist_ok=True)
+        with open(os.path.join(args.to, path), "w") as file:
+            file.write(content)
+    listed, rung = list(joiner.identity_keys(joiner.join_block(text))), joiner.place(sidecar)[0]
+    print(f"wrote {directory}: {', '.join(os.path.basename(path) for path in written)}; rung {rung}, "
+          f"waldo {head[:7]}, identities {', '.join(listed) or 'none'}. Review it, then sign every file and push:\n"
+          f"  ssh-keygen -Y sign -f <organizer key> -n waldo-join-series {' '.join(written)}\n"
+          f"  git add {run} && git commit -s -m '{run}: the first segment, rung {rung}' && git push\n"
+          f"  ./relay.py announce {args.series} {run}")
 
 
 def main():
@@ -810,13 +1060,31 @@ def main():
     writing.add_argument("--name", help="the new segment's run name; the last one's, its number one up, by default")
     writing.add_argument("--to", default=".", help="the organizer's clone of the runs repo; the current directory by default")
     writing.add_argument("--waldo-repo", default=WALDO_REPO, help="stamp this repo's main head as the segment's waldo")
+    branching = commands.add_parser("branch", help="write an experiment's arm: a segment of another series from any segment's last decided merge, for review")
+    branching.add_argument("series", help="the arm's series, not a laddered one")
+    branching.add_argument("--from", dest="merge", required=True, help="the merge record: runs/<run>/rounds/round-NNNN/merges/<identity>.yaml")
+    branching.add_argument("--name", required=True, help="the arm's run name")
+    branching.add_argument("--merge", dest="step", help="join's merge step, '{method: diloco-nesterov-f32-v1, momentum: 0.9, learning_rate: 0.7}'; "
+                           "the plain mean without it")
+    branching.add_argument("--rounds", help="the arm's pretraining rounds, over the segment's: '{pretrain: 8, tokens_per_round: 5570560}'")
+    branching.add_argument("--to", default=".", help="the organizer's clone of the runs repo; the current directory by default")
+    branching.add_argument("--waldo-repo", default=WALDO_REPO, help="stamp this repo's main head as the segment's waldo")
+    starting = commands.add_parser("start", help="write a laddered series' first segment from its first rung's template, for the organizer to sign")
+    starting.add_argument("series")
+    starting.add_argument("--name", help="the segment's run name; <series>-1 by default")
+    starting.add_argument("--identity", action="append", default=[], help="name=path/key.pub, an identity beside those whose join requests are in")
+    starting.add_argument("--to", default=".", help="the organizer's clone of the runs repo; the current directory by default")
+    starting.add_argument("--waldo-repo", default=WALDO_REPO, help="stamp this repo's main head as the segment's waldo")
     args = parser.parse_args()
     os.makedirs(args.state, exist_ok=True)
+    sys.stderr = Tee(sys.stderr, waldo_join().Log(Path(args.state) / "relay.log"))
     url = os.path.abspath(args.url) if args.url and os.path.exists(args.url) else args.url
     clone = Clone(url or f"https://github.com/{args.repo}.git", os.path.join(args.state, "clone"), args.branch)
     public = args.public_url or f"http://127.0.0.1:{args.port}"
-    if args.command == "next":
+    if args.command in ("next", "branch"):
         return write_next(args, Relay(clone, clone, os.path.join(args.state, "queue.sqlite")))
+    if args.command == "start":
+        return write_start(args, Relay(clone, clone, os.path.join(args.state, "queue.sqlite")))
     if args.command:
         organizer = Relay(clone, clone, os.path.join(args.state, "queue.sqlite"), public=public)
         try:

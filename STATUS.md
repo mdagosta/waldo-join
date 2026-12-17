@@ -5,13 +5,12 @@ proved the plumbing; next, a training ladder whose rung 0 is a 20M code base (pl
 
 ## main
 Goal: the Mac's own work: soaking alice, bob and carol, review, merges, pushes, the relay.
-Next: ~22:45 2026-12-16, `du` the three and the store against the 2026-12-15 22:43 lines in
-  `~/.waldo/join/code-1-du.txt`: if flat, ladder's last two steps (the week's soak, prune's flat
-  `du`) are met, and ladder goes to /merge. code-6 resumed in round 2, at 22:56 on ladder 7f4e395
-  (one shared `~/.waldo/lookaside`; bob's and carol's own caches deleted) and `waldo-8ffc1fb`
-  (`~/.waldo/join/launch.txt`), in the alice, bob, carol and relay tabs of "waldo-join mac"; the
-  relay restarted there 22:53 on ladder's relay.py. After code-6: diloco-2 (arm C, stop at 3.119);
-  when the GPU is idle, the 64-record check (ladder's Next).
+Next: the prune leak, for waldo-join dev on a new branch (plans/prune-as-it-goes.md, "The leak"):
+  join never prunes an ended segment whole, so each leaves ~1 GB in each identity's `models/` and
+  1-2.5 GB in `work/` (`du` 2026-12-15 22:43 to 2026-12-16 21:49 in `~/.waldo/join/code-1-du.txt`).
+  ladder merged 2026-12-16 on that reading. code-7 trains on main's checkout and `waldo-8ffc1fb`
+  (`~/.waldo/join/launch.txt`), in the alice, bob, carol and relay tabs of "waldo-join mac". Then
+  diloco-2 (arm C, stop at 3.119), and the 64-record check when the GPU is idle.
   A scoring pass timed (plans/slices-results.md): ~0.31 s a record, ~14 s fixed; the cache saves
   ~29 s of 122. b measured (2026-12-12): a round keeps ~32% of lockstep's drop, as language
   units did (33%); idle fell to 1-15%. Plan c (ladder plans/outer-step-experiment.md): the round-0
@@ -33,21 +32,29 @@ Order (the user, 2026-12-12): still experimenting. join-utils and join-diloco st
   the waldo branches go to main for real training.
 Needs me: none.
 Found:
-- The merged line's "loss" is the units' held-out loss before and after training, not the merged
-  model's (`announce`, waldo-join): live-31 round 2 read +550% from one unit (py-b, both replicas
-  0.008). Label it, or score the merge itself.
-- The relay logs only to its terminal, so a restart loses its history (the herdr scrollback keeps
-  about 3,200 lines). It needs a log file.
-- A roll commit's "The plan: series/<s>.yaml at <hash>" names the runs repo's tip, not the plan's
-  own commit (live-8's ca85a3f named f3fab9f9bd88, not adcf226).
-- No client tests for the relay's 409 and 422 replies to a join request.
 - "<segment> ends after round N, for dave" shows even when round N was the segment's last anyway
   (live-31, 2026-12-06 20:28).
-- Nothing prunes a joiner's packages: each identity's `models/` and `work/` and the store keep every
-  round forever (the soak left 175 GB per identity and 51 GB in `/var/tmp/waldo-join`, deleted
-  2026-12-07). Plan: plans/prune-as-it-goes.md.
-- A fresh home run with `--waldo` asks for provider details at startup (`main`, waldo-join): the
-  fallback to waldo's example needs a waldo source checkout, and the check runs before the segment's
-  `provider:` is read. carol was asked on code-1 (2026-12-07). Fix: the code plan names a provider
-  file in the runs repo (series/code/provider.json, plan version 2), and startup doesn't ask when the
-  segment names one.
+- Rung 0's gate (held-out loss at most 0.5) can't pass: code-6's units ended at 2.72-3.17, so the
+  series rolls code-N forever and a climb to the next rung has run only in tests. A plan setting,
+  not a code bug.
+From ladder (merged 2026-12-16), as it left them, to sort in the move to status.md and plans.md:
+- Found: waldo-join's `decided()` is still looser than join's reading of a round in two checks: a
+  merge's stage and its gate (`gated`), which need join's schedule. A quorum of closers would have
+  to sign such merges for the relay to prune or roll on one join doesn't take.
+- Found: one full `make test` run of four failed on 2026-12-13 and the output wasn't kept; three
+  reruns passed. Likely the timing-sensitive test noted under 58ce0e7. To catch it: `make test >
+  log 2>&1` until it fails, then `grep -A25 '^FAIL' log`.
+- Found: three identities on one Mac run three thermostats on one GPU's heat (ADR 0005 assumes one
+  per machine), each throttling its own process low; a minute's 1.5 s macmon sample often lands
+  between steps, reading under 20°C ("---"), and the thermostat skips that minute. To check: `grep
+  "thermostat: idle, no reading" ~/.waldo/join/logs/alice.log`.
+- Parked: plan version 2 (gate, provider, replicas), until the series opens up (plans/ladder.md,
+  "Plan version 2, for later"); series/code/provider.json is staged. Splitting the stack-v2-edu
+  index (plans/split-stack-v2-edu.md).
+- Later: a round waits on its slowest identity (plans/slowest-identity.md), judged by the user's
+  goal of 500 joiners of mixed speed.
+- Next experiments: diloco-2 (arm C) with B's merge and `learning_rate: 0.0003` by hand in its run
+  file, stopped after round 0 unless it scores 3.119 or lower (plans/outer-step-experiment.md, "Arm
+  C as decided again"); compare its closing minutes with code-5's 2-6 a unit. When the GPU is idle,
+  score code-5's and diloco-1's round merges at 64 records against the 256-record gaps
+  (plans/dealing-at-500.md, Steps).

@@ -113,7 +113,9 @@ class Join:
         accepted = list({record["unit"]: {"unit": record["unit"], "identity": record["identity"]} for record in submissions.values()}.values())
         evidence = [{"unit": unit, "start_loss": 2.0, "replicas": [{"identity": record["identity"], "heldout_loss": 1.5}
                                                                   for record in submissions.values() if record["unit"] == unit]} for unit in units]
-        record = {**base, "kind": "waldo-join-merge", "accepted": accepted, "dropped": [], "evidence": evidence, "model": model,
+        start = plan.get("base") if isinstance(plan.get("base"), dict) else {}
+        record = {**base, "kind": "waldo-join-merge", "base_sha256": start.get("model_sha256"), "accepted": accepted, "dropped": [],
+                  "evidence": evidence, "model": model,
                   "model_sha256": files["model.safetensors"], "files": files, "url": url}
         (self.home / "models" / model).mkdir(parents=True, exist_ok=True)
         self.commit(f"{self.run}/rounds/round-0000/merges/{self.identity}.yaml", record, f"{name} round 0: merge")

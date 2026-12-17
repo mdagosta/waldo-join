@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import sqlite3
@@ -7,6 +8,10 @@ import unittest.mock
 from test_relay import World, git, relay, setUpModule, sign  # noqa: F401 (setUpModule runs here too)
 
 joiner = relay.waldo_join()
+
+
+def sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def public_key(key):
@@ -41,7 +46,7 @@ class SeriesTest(World):
             with open(os.path.join(seed, path), "w") as file:
                 file.write(text)
         git(seed, "add", ".")
-        git(seed, "commit", "-q", "-m", message)
+        git(seed, "commit", "-q", "--allow-empty", "-m", message)
         git(seed, "pull", "-q", "--rebase", "origin", "main")
         git(seed, "push", "-q", "origin", "main")
 
@@ -60,10 +65,21 @@ class SeriesTest(World):
         self.add_run(name, {identity: self.keys[identity] for identity in ("alice", "bob")}, extra)
         self.relay.announce("live", f"runs/{name}")
 
+    # A round's merge starts from the round before's (its model_sha256 is the round's number), round 0 from the run's base.
+    def chained(self, run, round_number):
+        if round_number:
+            return f"{round_number - 1:x}" * 64
+        seed = os.path.join(self.tmp, "seed")
+        git(seed, "pull", "-q", "--rebase", "origin", "main")
+        with open(os.path.join(seed, "runs", run, "run.yaml")) as file:
+            base = joiner.join_block(file.read()).get("base")
+        return base.get("model_sha256") if isinstance(base, dict) else None
+
     def merge(self, run, round_number, **fields):
         rounds = f"runs/{run}/rounds/round-{round_number:04d}"
         claim = {"kind": "waldo-join-claim", "schema": 1, "run": run, "round": round_number, "slot": "close-1", "attempt": 1, "identity": "alice"}
         merge = {"kind": "waldo-join-merge", "schema": 1, "run": run, "round": round_number, "identity": "alice", "model": f"m{round_number}",
+                 "base_sha256": self.chained(run, round_number),
                  "url": f"file:///s/{run}/alice/m{round_number}", "model_sha256": f"{round_number:x}" * 64,
                  "files": {"model.safetensors": f"{round_number:x}" * 64}, **fields}
         files = {}
@@ -71,6 +87,150 @@ class SeriesTest(World):
             text = json.dumps(record, indent=2) + "\n"
             files.update({path: text, path + ".sig": sign(text, self.keys["alice"])})
         self.push(files, f"round {round_number}")
+
+    # As join prunes each identity's copies: a package only rounds before the last decided one name goes, and once the
+    # segment is finished, everything but its final merge. A file no record names yet, an upload ahead of its
+    # record, stays.
+    def test_the_relay_prunes_packages_only_earlier_rounds_name(self):
+        self.segment("live-1")
+        rounds = "runs/live-1/rounds/round-{:04d}/submissions/u0-alice.yaml"
+        for round_number, digest in ((0, "4" * 64), (1, "5" * 64)):
+            record = {"kind": "waldo-join-submission", "schema": 1, "run": "live-1", "round": round_number, "unit": "u0", "identity": "alice",
+                      "model": f"u0-{round_number}", "url": f"file:///s/live-1/alice/u0-{round_number}", "model_sha256": digest,
+                      "files": {"model.safetensors": digest}}
+            text = json.dumps(record, indent=2) + "\n"
+            path = rounds.format(round_number)
+            self.push({path: text, path + ".sig": sign(text, self.keys["alice"])})
+        for round_number in (0, 1):
+            self.merge("live-1", round_number, files={"model.safetensors": f"{round_number:x}" * 64, "config.json": "c" * 64})
+        held = ["0" * 64, "1" * 64, "4" * 64, "5" * 64, "c" * 64, "e" * 64, "f" * 64]
+        for digest in held:
+            with open(os.path.join(self.relay.packages.root, digest), "w") as file:
+                file.write("x" * 1000)
+        left = lambda: sorted(name for name in os.listdir(self.relay.packages.root) if name != "incoming")
+        with unittest.mock.patch("sys.stderr") as stderr:
+            self.relay.rolls()
+        self.assertEqual(left(), ["1" * 64, "5" * 64, "c" * 64, "e" * 64, "f" * 64], "round 0's, but the file round 1 shares")
+        self.assertIn("live: pruned 2 package file(s), 2.0 kB", "".join(call.args[0] for call in stderr.write.call_args_list))
+        self.relay.finish("live")
+        with self.relay.lock:
+            self.relay.prune()
+        self.assertEqual(left(), ["1" * 64, "c" * 64, "e" * 64, "f" * 64], "the finished segment's final merge, its base, and the upload")
+
+    # Join reads rounds in order and stops at the first undecided one, so a merge for a later round, such as one closer
+    # holding two close slots of round 13, moves nothing on.
+    def test_the_relay_prunes_only_up_to_the_last_of_the_unbroken_decided_rounds(self):
+        self.segment("live-1", rounds="{pretrain: 50}")
+        for round_number in (0, 1, 13):
+            self.merge("live-1", round_number)
+        for digest in ("0" * 64, "1" * 64):
+            with open(os.path.join(self.relay.packages.root, digest), "w") as file:
+                file.write("x")
+        with unittest.mock.patch("sys.stderr"):
+            self.relay.rolls()
+        self.assertEqual(sorted(name for name in os.listdir(self.relay.packages.root) if name != "incoming"), ["1" * 64],
+                         "round 1's merge, the base round 2 trains on, stays")
+
+    # Join gives an identity one close slot of a round (ReadState's holds), so one closer holding close-1 and close-2
+    # is one vote: round 1 isn't decided, and round 0's merge, the base it trains on, stays.
+    def test_one_identity_holding_two_close_slots_is_one_vote(self):
+        extra = (f"  closers: 2\n  rounds: {{pretrain: 50}}\n  base: {{model: old, url: 'file:///s/x/alice/old', model_sha256: {'e' * 64}, "
+                 f"files: {{model.safetensors: {'e' * 64}}}}}\n")
+        self.add_run("live-1", {identity: self.keys[identity] for identity in ("alice", "bob")}, extra)
+        self.relay.announce("live", "runs/live-1")
+        files = {}
+        for round_number, slot, identity in ((0, "close-1", "alice"), (0, "close-2", "bob"), (1, "close-1", "alice"), (1, "close-2", "alice")):
+            rounds = f"runs/live-1/rounds/round-{round_number:04d}"
+            claim = {"kind": "waldo-join-claim", "schema": 1, "run": "live-1", "round": round_number, "slot": slot, "attempt": 1, "identity": identity}
+            merge = {"kind": "waldo-join-merge", "schema": 1, "run": "live-1", "round": round_number, "identity": identity, "model": f"m{round_number}",
+                     "base_sha256": f"{round_number - 1:x}" * 64 if round_number else "e" * 64, "model_sha256": f"{round_number:x}" * 64, "files": {"model.safetensors": f"{round_number:x}" * 64}}
+            for path, record in ((f"{rounds}/claims/{slot}.yaml", claim), (f"{rounds}/merges/{identity}.yaml", merge)):
+                text = json.dumps(record, indent=2) + "\n"
+                files.update({path: text, path + ".sig": sign(text, self.keys[identity])})
+        self.push(files)
+        for digest in ("0" * 64, "1" * 64):
+            with open(os.path.join(self.relay.packages.root, digest), "w") as file:
+                file.write("x")
+        with unittest.mock.patch("sys.stderr"):
+            self.relay.rolls()
+        self.assertEqual(sorted(name for name in os.listdir(self.relay.packages.root) if name != "incoming"), ["0" * 64, "1" * 64],
+                         "round 0's merge: join hasn't decided round 1, so round 1 still trains from it")
+
+    # Join reads rounds in order, so a merge for the last round ahead of round 0's ends nothing.
+    def test_a_merge_for_the_last_round_ahead_of_the_rounds_before_it_doesnt_end_the_segment(self):
+        self.ladder([("r0", 10), ("r1", 10)])
+        self.first_segment()
+        self.merge("live-1", 1, gate={"after": "pretrain", "passed": True})
+        with unittest.mock.patch("builtins.print"), unittest.mock.patch("sys.stderr"):
+            self.assertEqual(self.climbed()[:2], ("runs/live-1", "open"), "round 0 isn't decided: join is still on it")
+
+    # A segment pushed but not yet announced builds on a round the relay may hold the last copy of.
+    def test_the_relay_keeps_the_base_of_a_segment_not_yet_announced(self):
+        self.segment("live-1", rounds="{pretrain: 50}")
+        for round_number in (0, 1, 2):
+            self.merge("live-1", round_number)
+        self.add_run("live-2", {"alice": self.keys["alice"]}, f"  base: {{model: m1, url: 'file:///s/live-1/alice/m1', model_sha256: {'1' * 64}, "
+                                                              f"files: {{model.safetensors: {'1' * 64}}}}}\n")
+        for digest in ("0" * 64, "1" * 64):
+            with open(os.path.join(self.relay.packages.root, digest), "w") as file:
+                file.write("x")
+        with unittest.mock.patch("sys.stderr"):
+            self.relay.rolls()
+        self.assertEqual(sorted(name for name in os.listdir(self.relay.packages.root) if name != "incoming"), ["1" * 64],
+                         "round 1's merge, live-2's base, stays until live-2 is announced")
+
+    # A segment finished in one series and running in another keeps what the running one needs.
+    def test_a_segment_in_two_series_prunes_as_the_one_still_running(self):
+        self.segment("live-1", rounds="{pretrain: 50}")
+        self.relay.announce("other", "runs/live-1")
+        for round_number in (0, 1, 2):
+            self.merge("live-1", round_number)
+        record = {"kind": "waldo-join-submission", "schema": 1, "run": "live-1", "round": 3, "unit": "u0", "identity": "alice",
+                  "model": "u0-3", "url": "file:///s/live-1/alice/u0-3", "model_sha256": "5" * 64, "files": {"model.safetensors": "5" * 64}}
+        text = json.dumps(record, indent=2) + "\n"
+        path = "runs/live-1/rounds/round-0003/submissions/u0-alice.yaml"
+        self.push({path: text, path + ".sig": sign(text, self.keys["alice"])})
+        self.relay.finish("other")
+        with open(os.path.join(self.relay.packages.root, "5" * 64), "w") as file:
+            file.write("x")
+        with unittest.mock.patch("sys.stderr"), unittest.mock.patch("builtins.print"):
+            self.relay.rolls()
+        self.assertIn("5" * 64, os.listdir(self.relay.packages.root), "round 3's submission: series live still runs live-1's round 3")
+
+    # Pruning reads a segment's records again only once they, or its state, change.
+    def test_prune_reads_a_segment_again_only_when_it_changes(self):
+        self.segment("live-1", rounds="{pretrain: 50}")
+        self.merge("live-1", 0)
+        read = []
+        records = self.relay.records
+        with unittest.mock.patch.object(self.relay, "records", lambda run: read.append(run) or records(run)), unittest.mock.patch("sys.stderr"):
+            for _ in range(2):
+                with self.relay.lock:
+                    self.relay.prune()
+            self.merge("live-1", 1)
+            with self.relay.lock:
+                self.relay.clone.fetch()
+                self.relay.prune()
+        self.assertEqual(read, ["runs/live-1", "runs/live-1"], "once, then again after round 1's merge")
+
+    # A finished segment keeps the merge it ended on, on the last rung the series' result, even when a straggler's merge
+    # decides a round after it.
+    def test_a_finished_segment_keeps_the_merge_it_ended_on(self):
+        self.ladder([("r0", 10)])
+        self.first_segment()
+        self.merge("live-1", 0)
+        self.merge("live-1", 1, gate={"after": "pretrain", "passed": True})
+        with unittest.mock.patch("builtins.print"):
+            self.assertEqual(self.climbed(), ("runs/live-1", "finished", ("r0", 0)))
+        self.merge("live-1", 2)
+        for digest in ("1" * 64, "2" * 64):
+            with open(os.path.join(self.relay.packages.root, digest), "w") as file:
+                file.write("x")
+        with self.relay.lock, unittest.mock.patch("sys.stderr"):
+            self.relay.clone.fetch()
+            self.relay.prune()
+        self.assertEqual(sorted(name for name in os.listdir(self.relay.packages.root) if name != "incoming"), ["1" * 64],
+                         "round 1's merge passed the last rung's gate: the series' result")
 
     def flush(self):
         with self.relay.lock:
@@ -102,6 +262,7 @@ class SeriesTest(World):
     def test_a_newcomer_ends_the_segment_after_the_round_in_flight(self):
         self.segment("live-1")
         self.plan(prompts=["def hello():"], mode="raw")
+        planned = git(os.path.join(self.tmp, "seed"), "rev-parse", "HEAD").stdout.strip()
         self.merge("live-1", 0)
         with self.relay.lock:
             self.relay.clone.fetch()
@@ -122,6 +283,7 @@ class SeriesTest(World):
         self.assertTrue(message.startswith("live-2: rolled from live-1, round 0; carol joined\n"), message)
         self.assertIn("Ended early, after round 0, for carol.", message)
         self.assertIn("Admitted: carol, series/live/requests/carol.yaml", message)
+        self.assertIn(f"The plan: series/live.yaml at {planned[:12]}.", message, "the plan's own commit, not the branch's tip")
 
     def test_a_segment_rolls_on_its_last_round_and_not_when_paused(self):
         self.segment("live-1", rounds="{pretrain: 1}")
@@ -287,6 +449,30 @@ class SeriesTest(World):
                                            ("alice <alice@waldo.invalid>",))
         self.assertEqual((status, answer["error"]), (422, "runs/live-1 ends after round 0, for a newcomer; update waldo-join"))
 
+    # An edit to a segment's run file once its rounds began would start join afresh under another pin, while the relay and
+    # waldo-join still count the old rounds: the relay takes no more of its records and won't roll it. Its sidecar may change.
+    def test_a_segment_edited_after_its_rounds_began_is_refused(self):
+        self.segment("live-1", rounds="{pretrain: 3}")
+        self.plan()
+        self.merge("live-1", 0)
+        self.push({"runs/live-1/waldo-join.yaml": "prompts: [hi]\n"})
+
+        def claim(round_number):
+            text = json.dumps({"kind": "waldo-join-claim", "schema": 1, "run": "live-1", "round": round_number, "slot": "close-1",
+                               "attempt": 1, "identity": "alice"}, indent=2) + "\n"
+            return self.relay.submit(f"runs/live-1/rounds/round-{round_number:04d}/claims/close-1.yaml", text, sign(text, self.keys["alice"]),
+                                     ["alice <alice@waldo.invalid>"])
+
+        status, answer = claim(1)
+        self.assertEqual(status, 201, answer)
+        self.flush()
+        self.push({"runs/live-1/run.yaml": self.relay.clone.text("runs/live-1/run.yaml").replace("pretrain: 3", "pretrain: 2")})
+        self.assertEqual(claim(2), (422, {"error": "runs/live-1/run.yaml or a file beside it changed after its rounds began; "
+                                                    "start a new segment instead"}))
+        self.merge("live-1", 1)
+        self.relay.rolls()
+        self.assertEqual(self.relay.page("live")["run"], "runs/live-1", "not rolled")
+
     def test_a_queue_from_before_series_plans_gains_the_end_mark(self):
         database = os.path.join(self.tmp, "old.sqlite")
         old = sqlite3.connect(database)
@@ -297,6 +483,228 @@ class SeriesTest(World):
         upgraded = relay.Relay(self.relay.clone, self.relay.committer, database, head=lambda: "a" * 40)
         self.assertIsNone(upgraded.page("live")["ends_after"])
 
+
+    # A ladder of rungs (ADR 0006): each a template and its files under series/live/<rung>/, pinned by sha256 in the plan.
+    TEMPLATE = ("kind: waldo-model-compose\n# rung {rung}\njoin:\n  closers: 1\n  rounds: {{pretrain: 1}}\n"
+                "  gates:\n    - after: pretrain\n      heldout_loss_at_most:\n        u0: 1.5\n      extra_rounds: 0\n")
+
+    def ladder(self, rungs, version=1, files=None, **fields):
+        pushed, ladder = {}, []
+        for rung, rounds in rungs:
+            template = self.TEMPLATE.format(rung=rung)
+            kept = {"tokenizer.json": json.dumps({"rung": rung}) + "\n"} if files is None else files.get(rung, {})
+            pushed[f"series/live/{rung}/run.yaml"] = template
+            pushed.update((f"series/live/{rung}/{name}", text) for name, text in kept.items())
+            ladder.append({"rung": rung, "template": {"path": f"series/live/{rung}/run.yaml", "sha256": sha(template)},
+                           "files": {name: sha(text) for name, text in kept.items()}, "rounds": rounds})
+        self.push(pushed, "templates")
+        self.plan(ladder=ladder, version=version, **fields)
+
+    def first_segment(self, name="live-1"):
+        with self.relay.lock:
+            self.relay.clone.fetch()
+        run, text, sidecar, files = self.relay.start("live", name, {"alice": self.public("alice")}, "a" * 40)
+        self.push({f"{run}/run.yaml": text, f"{run}/waldo-join.yaml": sidecar, **files})
+        self.relay.announce("live", run)
+        return text, sidecar
+
+    def climbed(self, run="live-1"):
+        self.relay.rolls()
+        page = self.relay.page("live")
+        return page["run"], page["state"], joiner.place(self.relay.clone.text(f"{page['run']}/waldo-join.yaml"))
+
+    def test_the_first_segment_is_written_from_the_first_rungs_template(self):
+        self.ladder([("r0", 10), ("r1", 10)])
+        self.request("carol")
+        self.flush()
+        text, sidecar = self.first_segment()
+        block = joiner.join_block(text)
+        self.assertEqual((block["name"], block.get("base"), list(joiner.identity_keys(block))), ("live-1", None, ["alice", "carol"]))
+        self.assertTrue(text.startswith("# live-1: written by relay.py start from rung r0 of series/live.yaml\n"), text)
+        self.assertEqual(joiner.place(sidecar), ("r0", 0))
+        self.assertEqual(self.relay.clone.text("runs/live-1/tokenizer.json"), '{"rung": "r0"}\n')
+        self.assertEqual(self.relay.page("live")["rung"], "r0")
+
+    def test_a_rung_whose_gate_passes_climbs_to_the_next_from_the_passing_merge(self):
+        self.ladder([("r0", 10), ("r1", 10)])
+        self.first_segment()
+        self.merge("live-1", 0)
+        self.merge("live-1", 1, gate={"after": "pretrain", "passed": True})
+        self.assertEqual(self.climbed(), ("runs/live-2", "open", ("r1", 0)))
+        text = self.relay.clone.text("runs/live-2/run.yaml")
+        self.assertTrue(text.startswith("# live-2: rolled by the relay from runs/live-1/rounds/round-0001/merges/alice.yaml\nkind: waldo-model-compose\n"
+                                        "# rung r1\njoin:\n  name: live-2\n  base:\n"), text)
+        self.assertEqual(joiner.join_block(text)["base"]["model"], "m1")
+        self.assertEqual(self.relay.clone.text("runs/live-2/tokenizer.json"), '{"rung": "r1"}\n')
+        message = self.relay.clone.git("log", "-1", "--format=%B", "origin/main")
+        self.assertIn("The rung: r1, after r0's gate passed.", message)
+
+    def test_a_rung_whose_gate_fails_rolls_again_and_counts_its_rounds(self):
+        self.ladder([("r0", 10), ("r1", 10)])
+        self.first_segment()
+        self.merge("live-1", 0)
+        self.merge("live-1", 1, gate={"after": "pretrain", "passed": False})
+        self.assertEqual(self.climbed(), ("runs/live-2", "open", ("r0", 2)))
+        self.assertEqual(self.relay.clone.text("runs/live-2/tokenizer.json"), '{"rung": "r0"}\n')
+        self.assertIn("The rung: r0 again, 2 of its 10 rounds spent.", self.relay.clone.git("log", "-1", "--format=%B", "origin/main"))
+        self.merge("live-2", 0, gate={"after": "pretrain", "passed": True})
+        self.assertEqual(self.climbed(), ("runs/live-3", "open", ("r1", 0)))
+
+    def test_a_rung_that_spends_its_budget_waits_for_a_new_plan(self):
+        self.ladder([("r0", 2), ("r1", 10)])
+        self.first_segment()
+        self.merge("live-1", 0)
+        self.merge("live-1", 1, gate={"after": "pretrain", "passed": False})
+        with unittest.mock.patch("builtins.print") as printed:
+            self.assertEqual(self.climbed(), ("runs/live-1", "open", ("r0", 0)))
+        self.assertIn("rung r0 spent 2 of its 2 rounds without passing; waiting for a new plan", str(printed.call_args_list))
+        self.ladder([("r0", 4), ("r1", 10)], version=2)
+        self.assertEqual(self.climbed(), ("runs/live-2", "open", ("r0", 2)))
+
+    def test_passing_the_last_rung_finishes_the_series(self):
+        self.ladder([("r0", 10)])
+        self.first_segment()
+        self.merge("live-1", 0)
+        self.merge("live-1", 1, gate={"after": "pretrain", "passed": True})
+        with unittest.mock.patch("builtins.print") as printed:
+            self.assertEqual(self.climbed(), ("runs/live-1", "finished", ("r0", 0)))
+        self.assertIn("passed rung r0, the last; the series is done", str(printed.call_args_list))
+
+    def test_a_newcomer_ends_a_rungs_segment_early_and_it_rolls_the_same_rung(self):
+        self.ladder([("r0", 10), ("r1", 10)], early=1)
+        self.first_segment()
+        self.merge("live-1", 0)
+        self.request("carol")
+        self.flush()
+        self.assertEqual(self.climbed(), ("runs/live-2", "open", ("r0", 1)))
+        self.assertIn("carol", joiner.identity_keys(joiner.join_block(self.relay.clone.text("runs/live-2/run.yaml"))))
+
+    def test_a_rung_whose_files_dont_match_the_plan_doesnt_roll(self):
+        self.ladder([("r0", 10), ("r1", 10)])
+        self.first_segment()
+        self.push({"series/live/r1/tokenizer.json": "changed\n"})
+        self.merge("live-1", 0)
+        self.merge("live-1", 1, gate={"after": "pretrain", "passed": True})
+        with unittest.mock.patch("builtins.print") as printed:
+            self.assertEqual(self.climbed()[0], "runs/live-1")
+        self.assertIn("series/live/r1/tokenizer.json isn't the file the plan pins", str(printed.call_args_list))
+
+    def test_a_rung_without_a_gate_is_refused(self):
+        self.TEMPLATE = "join:\n  closers: 1\n  rounds: {{pretrain: 1}}\n# {rung}\n"
+        self.ladder([("r0", 10)])
+        with self.assertRaisesRegex(ValueError, "series/live/r0/run.yaml gates no stage it has rounds for"):
+            self.first_segment()
+
+    # `next` would have to guess the rung and its budget; the relay rolls a laddered series, or says why it can't.
+    def test_next_refuses_a_laddered_series(self):
+        self.ladder([("r0", 10)])
+        self.first_segment()
+        self.merge("live-1", 0)
+        with self.assertRaisesRegex(ValueError, "series/live.yaml has a ladder"):
+            self.relay.following("live", "runs/live-1/rounds/round-0000/merges/alice.yaml", "a" * 40)
+
+    # An experiment's arm: another series' segment from a decided merge of any series, laddered too, with the plan's merge
+    # set, so arms that differ only in how they merge start from one model.
+    def test_branch_writes_an_arm_from_a_decided_merge(self):
+        self.ladder([("r0", 10)])
+        self.first_segment()
+        self.merge("live-1", 0)
+        path, step = "runs/live-1/rounds/round-0000/merges/alice.yaml", "{method: diloco-nesterov-f32-v1, momentum: 0.9, learning_rate: 0.7}"
+        run, text, sidecar, _, _ = self.relay.branch("arms", path, "a" * 40, "arm-b1", step)
+        block = relay.yaml.load(text, Loader=relay.Unique)["join"]
+        self.assertEqual((run, block["name"], block["base"]["model"], block["merge"]),
+                         ("runs/arm-b1", "arm-b1", "m0", {"method": "diloco-nesterov-f32-v1", "momentum": 0.9, "learning_rate": 0.7}))
+        self.assertEqual(joiner.sidecar(sidecar)["waldo"], "a" * 40)
+        self.assertNotIn("merge", relay.run_plan_block(self.relay.branch("arms", path, "a" * 40, "arm-a1")[1]), "the plain mean, as before")
+        # An arm that continues a DiLoCo arm carries its momentum into its first round.
+        carried = self.relay.branch("arms", path, "a" * 40, "arm-d1", step.replace("}", ", across_segments: true}"))[1]
+        self.assertIs(relay.yaml.load(carried, Loader=relay.Unique)["join"]["merge"]["across_segments"], True)
+        self.assertIn("across_segments: true}", carried)
+        with self.assertRaisesRegex(ValueError, "--merge names"):
+            self.relay.branch("arms", path, "a" * 40, "arm-d1", step.replace("}", ", across_segments: yes please}"))
+        # Half-length rounds: twice the rounds at half the tokens; the rounds' other fields stay.
+        halved = self.relay.branch("arms", path, "a" * 40, "arm-c1", rounds="{pretrain: 8, tokens_per_round: 500}")[1]
+        self.assertEqual(relay.yaml.load(halved, Loader=relay.Unique)["join"]["rounds"], {"pretrain": 8, "tokens_per_round": 500})
+        for given in ("{pretrain: 0}", "{pretrain: 8, posttrain: 1}", "{pretrain: eight}", "[8]"):
+            with self.assertRaisesRegex(ValueError, "--rounds", msg=given):
+                self.relay.branch("arms", path, "a" * 40, "arm-c1", rounds=given)
+        for series, name, given, why in (("live", "arm-b1", step, "series/live.yaml has a ladder"),
+                                         ("arms", "live-1", step, "runs/live-1 is in the runs repo already"),
+                                         ("arms", "arm-b1", "{method: diloco-nesterov-f32-v1, momentum: 1, learning_rate: 0.7}", "--merge names"),
+                                         ("arms", "arm-b1", "{method: adam, momentum: 0.9, learning_rate: 0.7}", "--merge names"),
+                                         ("arms", "arm-b1", "{method: diloco-nesterov-f32-v1, momentum: 0.9}", "--merge names")):
+            with self.assertRaisesRegex(ValueError, why):
+                self.relay.branch(series, path, "a" * 40, name, given)
+        self.merge("live-1", 1)
+        with self.assertRaisesRegex(ValueError, "round 0 isn't round 1, the last decided"):
+            self.relay.branch("arms", path, "a" * 40, "arm-b1")
+
+    # The relay prunes what rounds before the last decided one left, so next builds on that round's merge.
+    def test_next_builds_only_on_the_last_decided_round(self):
+        self.segment("live-1", rounds="{pretrain: 50}")
+        for round_number in (0, 1, 2):
+            self.merge("live-1", round_number)
+        with self.assertRaisesRegex(ValueError, "round 1 isn't round 2, the last decided"):
+            self.relay.following("live", "runs/live-1/rounds/round-0001/merges/alice.yaml", "a" * 40)
+        self.assertEqual(self.relay.following("live", "runs/live-1/rounds/round-0002/merges/alice.yaml", "a" * 40)[0], "runs/live-2")
+
+    # join prunes the run a segment starts from, all of it once that run has ended: a segment finished in every series it's
+    # in, by a roll or by finish, gets ended.yaml beside its run file.
+    def test_a_segment_finished_in_every_series_its_in_is_marked_ended(self):
+        self.segment("live-1", rounds="{pretrain: 1}")
+        self.relay.announce("other", "runs/live-1")
+        self.plan()
+        self.merge("live-1", 0)
+        self.relay.rolls()
+        self.assertEqual(self.relay.page("live")["run"], "runs/live-2")
+        self.assertIsNone(self.relay.clone.text("runs/live-1/ended.yaml"), "still running in other")
+        self.relay.finish("other")
+        self.relay.rolls()
+        with self.relay.lock:
+            self.relay.clone.fetch()
+        self.assertEqual(json.loads(self.relay.clone.text("runs/live-1/ended.yaml")), {"kind": "waldo-join-ended", "run": "live-1"})
+        self.assertIsNone(self.relay.clone.text("runs/live-2/ended.yaml"))
+        # A first pass can end dozens at once: the subject counts them, the body names them.
+        self.assertEqual(self.relay.clone.git("log", "-1", "--format=%B", "origin/main").strip(), "waldo-join: 1 segment ended\n\nlive-1")
+
+    # join reads and pins the tokenizer file a run file names beside it, so the next segment carries it, rolled or by next.
+    def test_the_next_segment_carries_the_tokenizer_file_its_run_file_names(self):
+        tokenized = "architecture:\n  tokenizer: {artifact_path: tokenizer.json}\n" + self.body()
+        self.push({"runs/live-1/run.yaml": tokenized, "runs/live-1/tokenizer.json": '{"vocabulary": 1}\n'})
+        self.relay.announce("live", "runs/live-1")
+        self.merge("live-1", 0)
+        self.assertEqual(self.relay.following("live", "runs/live-1/rounds/round-0000/merges/alice.yaml", "a" * 40)[4],
+                         {"tokenizer.json": '{"vocabulary": 1}\n'})
+        self.plan()
+        self.relay.rolls()
+        self.assertEqual(self.relay.page("live")["run"], "runs/live-2")
+        self.assertEqual(self.relay.clone.text("runs/live-2/tokenizer.json"), '{"vocabulary": 1}\n')
+
+    # A plan that doesn't check may still have a ladder; next can't tell, so it waits for one that checks.
+    def test_next_refuses_a_series_whose_plan_doesnt_check(self):
+        self.segment("live-1")
+        self.merge("live-1", 0)
+        texts = signed_plan(self.keys["organizer"], "live", ladder=[])
+        self.push({**texts, "series/live.yaml.sig": signed_plan(self.keys["mallory"], "live")["series/live.yaml.sig"]})
+        with self.assertRaisesRegex(ValueError, "series/live.yaml doesn't check"):
+            self.relay.following("live", "runs/live-1/rounds/round-0000/merges/alice.yaml", "a" * 40)
+
+    # A stage with no rounds is never gated, so its gate is no gate.
+    def test_a_rung_gated_only_after_a_stage_with_no_rounds_is_refused(self):
+        self.TEMPLATE = "join:\n  closers: 1\n  rounds: {{pretrain: 2}}\n  gates:\n    - after: posttrain\n      extra_rounds: 0\n# {rung}\n"
+        self.ladder([("r0", 10)])
+        with self.assertRaisesRegex(ValueError, "series/live/r0/run.yaml gates no stage it has rounds for"):
+            self.first_segment()
+
+    def test_a_ladder_names_its_rungs_templates_files_and_budgets(self):
+        good = {"rung": "r0", "template": {"path": "series/live/r0/run.yaml", "sha256": "a" * 64}, "files": {"tokenizer.json": "b" * 64}, "rounds": 1}
+        for name, ladder in {"empty": [], "no budget": [{**good, "rounds": 0}], "elsewhere": [{**good, "template": {"path": "runs/x/run.yaml", "sha256": "a" * 64}}],
+                             "twice": [good, good], "bad file": [{**good, "files": {"../x": "b" * 64}}], "a run file": [{**good, "files": {"run.yaml": "b" * 64}}],
+                             "bad sha": [{**good, "template": {"path": "series/live/r0/run.yaml", "sha256": "x"}}]}.items():
+            texts = signed_plan(self.keys["organizer"], "live", ladder=ladder)
+            self.assertIsNone(joiner.series_plan(texts["series/live.yaml"], texts["series/live.yaml.sig"], "live")[0], name)
+        texts = signed_plan(self.keys["organizer"], "live", ladder=[good])
+        self.assertIsNotNone(joiner.series_plan(texts["series/live.yaml"], texts["series/live.yaml.sig"], "live")[0])
 
 if __name__ == "__main__":
     unittest.main()
