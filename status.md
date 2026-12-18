@@ -7,11 +7,15 @@ contributors are measured on it (plans.md).
 ## main
 Goal: the Mac's own work: running alice, bob, carol and the relay, the experiments' Mac steps,
   review, merges, pushes.
-Next: the prune leak (plans.md, "Next: the prune leak"): its fix is on waldo's join-utils, planned in
-  waldo by the waldo mac session and worked in waldo dev; here, build `--waldo` from it, restart the
-  three, and check `du` at a segment roll. Meanwhile code-7 trains on main's checkout and
-  `waldo-8ffc1fb` (`~/.waldo/join/launch.txt`), in the alice, bob, carol and relay tabs of
-  "waldo-join mac"; then diloco-2 and the 64-record check (plans.md, "Merging at 500").
+Next: coding-1 trains, in a new series `coding`: diloco-1's setup with 12 mixed units a round, from
+  code-4's final merge, to test merging groups of units (runs/coding-1, announced 2026-12-17). The
+  three started on it at 00:21 on main's checkout and `waldo-52cc1c8`
+  (`~/.waldo/join/coding-launch.txt`), in the alice, bob, carol and relay tabs of "waldo-join mac";
+  code-7 was stopped. Compare its merges with diloco-1's (3.129, 3.067, 2.995, 2.904).
+  The prune leak's fix is in: `waldo-52cc1c8` is join-diloco 52cc1c8 with join-utils 43bc94a, and its
+  first pass freed 10-17 GB per identity (`~/.waldo/join/code-1-du.txt`); still to check `du` before
+  and after coding-1's end (plans.md, "Next: the prune leak"). Then diloco-2 (plans.md, "Merging at
+  500"); the 64-record check is done.
 Needs me: none.
 Found:
 - waldo-join's `decided()` is still looser than join's reading of a round in two checks: a merge's
