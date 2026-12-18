@@ -99,28 +99,14 @@ On 2026-12-17 alice trained on battery for about 50 minutes: `power()` (waldo-jo
 batt` each minute but only warns once, and training carried on. Running a battery down on training
 isn't worth it.
 
-- [ ] On battery, pause all model building: training, closing (scoring merges) and anything else
-  that runs waldo on the CPU or GPU. Training can pause by holding `gpu.throttle` at 0 (waldo waits
-  between steps); closing and the rest pause before they start. Back on AC, return to the level it
-  had, and the thermostat carries on.
-- [ ] The status line shows "on battery" as a field, the way it shows "saved", in the warning's
-  yellow, in place of an ETA that would mislead.
-- [ ] The warning, when the power goes to battery, is just `on battery power: training paused`.
-- [ ] Keep what can be kept: a paused unit keeps its checkpoints and resumes from them. A claim may
-  lapse after `claim_minutes` (480, 8 hours) and go to another identity's computer; that's
-  accepted.
+- [ ] **battery-pause**: on battery, pause all model building, and say so (`## battery-pause`).
 
 ### Read-only checks as one script
 
 The Mac's Claude runs the same checks again and again as fresh pipelines (grep, cut, head), each
 one a permission prompt the user has to read. As one read-only script, it can be allowed once.
 
-- [ ] `tools/look.sh`, each subcommand with a Makefile target of the same name, changing nothing:
-  - `tabs`: the last two lines of the alice, bob and carol tabs, and the relay log's latest lines.
-  - `sleeps [HH:MM]`: sleep, wake and AC/battery changes from `pmset -g log` since a time, and who
-    holds sleep off (`pmset -g assertions`).
-  - `du`: each identity's models/, work/ and store, appended to `~/.waldo/join/code-1-du.txt`.
-  - `heads FILE`: a file's headings, with line numbers.
+- [ ] **look**: `tools/look.sh` and its Makefile targets (`## look`).
 
 ### A round waits on its slowest identity
 
@@ -223,3 +209,72 @@ comes from data/stack-v2-edu-shards-by-language.tsv, numbered in manifest order.
 
 waldo's Mac Claude will send waldo-join's items from waldo's TODO.md (moving to waldo's plans.md on
 md/waldito); they go here, then into the parts above.
+
+## battery-pause
+
+On battery, waldo-join pauses all model building, and on AC it carries on where it was. Training
+on battery isn't worth wearing out the battery (the user, 2026-12-17). Today `power()` (waldo-join)
+reads `pmset -g batt` each minute, from the thermostat and at startup, warns once, and training
+carries on; tests/test_waldo_join.py has a test of that warning.
+
+### Requirements
+
+- **Everything that builds a model pauses:** training, closing (scoring merges), and anything else
+  that runs waldo on the CPU or GPU. Network work (fetching records, shards, packages) can go on.
+- **Training** pauses by holding `gpu.throttle` at 0 (waldo waits between steps; the thermostat's
+  comment on a level of 0). The thermostat doesn't step while paused. Back on AC, the throttle goes
+  back to the level it had, and the thermostat carries on from there.
+- **Closing and the rest** wait before they start while on battery. One already running may finish
+  or pause, whichever is simpler; say which in the code.
+- **The warning**, when the power goes to battery, is just `on battery power: training paused`, in
+  the warning's yellow, once per change. Back on AC, one line saying training resumed.
+- **The status line** shows `on battery` as a field, the way it shows `saved`, in the warning's
+  yellow, in place of the ETA, which would mislead while paused.
+- **Keep what can be kept:** a paused unit keeps its checkpoints and resumes from them. A claim may
+  lapse after `claim_minutes` (480, 8 hours) and go to another identity's computer; that's accepted.
+- **Off macOS** nothing changes.
+
+### Steps
+
+- [ ] **Tests first:** extend the battery test so it fails today: on battery, the throttle is set
+  to 0 and the warning is the new one; on AC again, the old level comes back; the thermostat
+  doesn't step while paused; a close doesn't start while paused.
+- [ ] **Pause training** in `power()` and `step()`.
+- [ ] **Hold closing** and anything else that runs waldo while on battery.
+- [ ] **The status line's field** and the two warnings.
+- [ ] **On the Mac** (after /merge): unplug for a few minutes while the three train, and see each
+  pause and resume.
+
+## look
+
+`tools/look.sh`: the read-only checks the Mac's Claude runs again and again, as one script that can
+be allowed once, so the user stops reading a new pipeline at every prompt. It runs on the Mac (pmset,
+`hc`, the identities' homes); in the container, tests stub those.
+
+### Requirements
+
+- **Changes nothing:** reads and prints only. The one exception is `du`, which appends its reading
+  to a file under `~/.waldo/join/`.
+- **Each subcommand has a Makefile target of the same name**, so `make tabs`, `make sleeps` and so on.
+- **Subcommands:**
+  - `tabs`: the last two non-blank lines of the alice, bob and carol tabs (`hc read <tab>`), and the
+    relay log's latest lines (`~/.waldo/relay/state/relay.log`).
+  - `sleeps [HH:MM]`: sleep, wake and AC/battery changes from `pmset -g log` since a time (today's
+    midnight by default), then who holds sleep off now (`pmset -g assertions`).
+  - `du`: each identity's models/, work/ and store sizes, appended to `~/.waldo/join/code-1-du.txt`
+    with the time, in the format already there, and printed.
+  - `heads FILE`: a file's markdown headings, with line numbers.
+- **Plain bash 3.2** (macOS's), no heredocs inside `$(...)`.
+
+### Open question
+
+- How `tabs` finds the tabs: Herdr's tab ids (t2g, t2h, t2j today) change when a space is rebuilt.
+  By name, if `hc` can look one up; otherwise from a line in `~/.waldo/join/` the Mac keeps.
+
+### Steps
+
+- [ ] **Tests first**, with pmset, hc and the homes stubbed: each subcommand's output on a fixed
+  input, and that nothing but `du`'s file is written.
+- [ ] **`tools/look.sh`** and the four Makefile targets.
+- [ ] **On the Mac** (after /merge): each target once against the running three; then the user
+  allows `tools/look.sh` in the settings.
