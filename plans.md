@@ -29,13 +29,21 @@ exports and fetched files (1.3-2.5 GB each). Every one of those segments has the
 The cause, in join-utils' `internal/join/prune.go`: `prune()` looks only at `previous`, the run the
 current plan's base came from. Segments two or more back are never looked at again.
 
-- [ ] waldo (join-utils, then merged into join-diloco; its plan in waldo's plans.md, worked in waldo
+- [x] waldo (join-utils, then merged into join-diloco; its plan in waldo's plans.md, worked in waldo
   dev): each pass prunes every ended segment (its rounds, exports and fetched files), keeping only
   a merge that a live segment's plan names as its base. No separate cleanup: the first pass on the
   fix clears what's there now (about 6 GB of `models/` and 4-5 GB of `work/` per identity).
-- [ ] The Mac: build `--waldo` from the fixed branch; restart alice, bob and carol on it.
-- [ ] Checked live: `du` before and after a segment roll, with no ended segment left in any
-  identity's `models/` or `work/`.
+  Done: join-utils 43bc94a, merged into join-diloco 52cc1c8.
+- [x] The Mac: build `--waldo` from the fixed branch; restart alice, bob and carol on it.
+  Done 2026-12-16: `~/.waldo/join/bin/waldo-52cc1c8`. Its first pass freed 10-17 GB per identity.
+- [x] Checked live: `du` before and after a segment roll, with no ended segment left in any
+  identity's `models/` or `work/`. Done 2026-12-18, at the roll from coding-1 to coding-2
+  (`relay.py finish coding`): each identity pruned coding-1 (5.1-9.0 GB) and came back to models
+  5.9 GB and work 1.9 GB (from 7.9-9.8 and 4.2-4.5), within 0.3 GB of the 2026-12-16 level; the
+  store went from 4.6 to 1.9 GB and the relay's packages from 7.1 to 4.9 GB. What's left is
+  coding-2's base (code-4's final merge) and two segments the relay never ended, so join keeps them
+  rightly: code-7 (stopped by hand; code-6's merge copy, its base, and a unit) and diloco-1 (its
+  series' last segment; its round 3). `relay.py finish code` and `finish diloco` would end them.
 
 ### Merging at 500: the experiments on the code series
 
