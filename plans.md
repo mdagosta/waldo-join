@@ -64,16 +64,62 @@ Merges to measure are copied by hand into `~/.waldo/baseline/models` before join
   (`relay.py branch`, reviewed before it starts); stopped after round 0 unless its merge scores
   3.119 or lower (outer-step-experiment.md, "Arm C as decided again"). Compare its closing minutes
   with code-5's 2-6 a unit.
-- [ ] The 64-record check, when the GPU is idle: score code-5's and diloco-1's round merges at 64
+- [x] The 64-record check, when the GPU is idle: score code-5's and diloco-1's round merges at 64
   records and compare their gaps with the 256-record ones. If the order and the gaps hold, to
   within the 0.01 seed noise, closers can score 64 records, and a unit closes in about a third of
   the time (dealing-at-500.md).
+  Done 2026-12-17, on waldo-52cc1c8 (`~/.waldo/baseline/score64/`: score.py, results.tsv). The
+  256-record passes reproduce the recorded means exactly, on the yardstick's own records (32 of
+  32 hashes). Means of the four probes:
+
+  | merge | r0 256 | r0 64 | r1 256 | r1 64 | r2 256 | r2 64 | r3 256 | r3 64 |
+  |---|---|---|---|---|---|---|---|---|
+  | code-5 | 3.139 | 3.241 | 3.109 | 3.217 | 3.060 | 3.169 | 3.012 | 3.118 |
+  | diloco-1 | 3.129 | 3.240 | 3.067 | 3.166 | 2.995 | 3.092 | 2.904 | 3.003 |
+
+  - 64 records score about 0.10 higher on every merge (+0.097 to +0.112): a harder subset, so a
+    64-record score never compares with a 256-record one, and stop rules (3.119) stay in 256 terms.
+  - diloco-1 minus code-5, by round, at 256 and 64: r0 -0.010, -0.001; r1 -0.042, -0.051; r2
+    -0.065, -0.077; r3 -0.108, -0.115. Every gap outside the noise keeps its sign; the most a gap
+    moves is 0.012 (r2), just over the 0.01 noise.
+  - One pair of the 28 swaps order: code-5 r2 and diloco-1 r1, 0.007 apart at 256 and 0.003 the
+    other way at 64, both inside the noise.
+  - A pass takes 16 s at 64 records against 55 s at 256: a unit closes in about 0.3 of the time.
+  - So 64 records rank merges as 256 do, up to the noise, with gaps moving by up to about 0.01.
 - [ ] If diloco-2's lower inner lr wins, try it on the language pool, to see whether skewed units
   then merge closer to mixed ones (many-slices.md).
 - [ ] The matched lockstep baseline from code-4's final merge (a sync run at 341 steps of 192
   sequences, leaving out the yardstick's held-out records), when the GPU has a gap: drops compare
   only at one starting loss, and the first baseline started from code-3's (outer-step-experiment.md,
   "3. Lockstep at a unit's serial steps").
+
+### No training on battery
+
+On 2026-12-17 alice trained on battery for about 50 minutes: `power()` (waldo-join) reads `pmset -g
+batt` each minute but only warns once, and training carried on. Running a battery down on training
+isn't worth it.
+
+- [ ] On battery, pause all model building: training, closing (scoring merges) and anything else
+  that runs waldo on the CPU or GPU. Training can pause by holding `gpu.throttle` at 0 (waldo waits
+  between steps); closing and the rest pause before they start. Back on AC, return to the level it
+  had, and the thermostat carries on.
+- [ ] The status line shows "on battery" as a field, the way it shows "saved", in the warning's
+  yellow, in place of an ETA that would mislead.
+- [ ] Keep what can be kept: a paused unit keeps its checkpoints and resumes from them. A claim may
+  lapse after `claim_minutes` (480, 8 hours) and go to another identity's computer; that's
+  accepted.
+
+### Read-only checks as one script
+
+The Mac's Claude runs the same checks again and again as fresh pipelines (grep, cut, head), each
+one a permission prompt the user has to read. As one read-only script, it can be allowed once.
+
+- [ ] `tools/look.sh`, each subcommand with a Makefile target of the same name, changing nothing:
+  - `tabs`: the last two lines of the alice, bob and carol tabs, and the relay log's latest lines.
+  - `sleeps [HH:MM]`: sleep, wake and AC/battery changes from `pmset -g log` since a time, and who
+    holds sleep off (`pmset -g assertions`).
+  - `du`: each identity's models/, work/ and store, appended to `~/.waldo/join/code-1-du.txt`.
+  - `heads FILE`: a file's headings, with line numbers.
 
 ### A round waits on its slowest identity
 
