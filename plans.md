@@ -105,6 +105,7 @@ isn't worth it.
   had, and the thermostat carries on.
 - [ ] The status line shows "on battery" as a field, the way it shows "saved", in the warning's
   yellow, in place of an ETA that would mislead.
+- [ ] The warning, when the power goes to battery, is just `on battery power: training paused`.
 - [ ] Keep what can be kept: a paused unit keeps its checkpoints and resumes from them. A claim may
   lapse after `claim_minutes` (480, 8 hours) and go to another identity's computer; that's
   accepted.
