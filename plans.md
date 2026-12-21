@@ -110,8 +110,10 @@ isn't worth it.
 - [x] **battery-pause**: on battery, pause all model building, and say so. Training holds at
   `gpu.throttle` 0 (a pass already running, closing included, waits inside it); no pass, prompt or
   next segment's forecast starts; `on battery` in yellow on the status line; on AC, the old level.
-- [ ] On the Mac, once the three run it (after main reaches GitHub): unplug for a few minutes while
-  they train, and see each pause and resume.
+- [x] On the Mac, once the three run it (after main reaches GitHub): unplug for a few minutes while
+  they train, and see each pause and resume. Done 2026-12-20 on ce11302: each paused 20:49
+  (`gpu.throttle is 0` in waldo's log) and resumed 20:50-20:51 at its old level; bob and carol
+  stepped again within a minute, and alice stayed at her thermostat's 0.00, set for heat before.
 
 ### Read-only checks as one script
 
