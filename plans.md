@@ -116,9 +116,12 @@ one a permission prompt the user has to read. As one read-only script, it can be
 
 - [x] **look**: `tools/look.sh` (tabs, sleeps, du, heads) and its Makefile targets, with
   tests/test_look.py. `tabs` finds the tabs by Herdr's `where` label, so no tab ids to keep.
-- [ ] On the Mac: each target once against the running three; then the user allows
+- [x] On the Mac: each target once against the running three; then the user allows
   `Bash(tools/look.sh:*)` in the settings, and Claude calls it as `tools/look.sh …`. Never a make
   target: `make heads FILE=x --eval='$(shell …)'` runs anything, so those still ask.
+  Done 2026-12-20: all four worked on the three; allowed in `.claude/settings.local.json`.
+- [ ] `sleeps` folds each maintenance DarkWake and the Sleep after it into one line: a day asleep
+  on battery (2026-12-20 09:34-17:39) printed about 75 lines, a pair every 15 minutes.
 
 ### A round waits on its slowest identity
 
