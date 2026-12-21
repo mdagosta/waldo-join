@@ -7,7 +7,10 @@ contributors are measured on it (plans.md).
 ## main
 Goal: the Mac's own work: running alice, bob, carol and the relay, the experiments' Mac steps,
   review, merges, pushes.
-Next: coding-2 trains, in the series `coding`: diloco-1's setup with 12 mixed units a round, each
+Next: one upstream PR to waldo from join-utils, with join-diloco brought into it (plans.md, "One
+  upstream PR from join-utils"): worked in waldo dev, then synced out, pushed and opened from the
+  Mac. Then the look branch, brought out of waldo dev, reviewed and merged.
+  coding-2 trains, in the series `coding`: diloco-1's setup with 12 mixed units a round, each
   341 steps as in diloco-1, from code-4's final merge (runs/coding-2). The three started on it at
   2026-12-18 12:54 on main's checkout and `waldo-52cc1c8` (`~/.waldo/join/coding-launch.txt`), in
   the alice, bob, carol and relay tabs of "waldo-join mac". Compare its merges with diloco-1's
