@@ -114,7 +114,11 @@ isn't worth it.
 The Mac's Claude runs the same checks again and again as fresh pipelines (grep, cut, head), each
 one a permission prompt the user has to read. As one read-only script, it can be allowed once.
 
-- [ ] **look**: `tools/look.sh` and its Makefile targets (`## look`).
+- [x] **look**: `tools/look.sh` (tabs, sleeps, du, heads) and its Makefile targets, with
+  tests/test_look.py. `tabs` finds the tabs by Herdr's `where` label, so no tab ids to keep.
+- [ ] On the Mac: each target once against the running three; then the user allows
+  `Bash(tools/look.sh:*)` in the settings, and Claude calls it as `tools/look.sh …`. Never a make
+  target: `make heads FILE=x --eval='$(shell …)'` runs anything, so those still ask.
 
 ### A round waits on its slowest identity
 
@@ -252,37 +256,3 @@ carries on; tests/test_waldo_join.py has a test of that warning.
 - [ ] **The status line's field** and the two warnings.
 - [ ] **On the Mac** (after /merge): unplug for a few minutes while the three train, and see each
   pause and resume.
-
-## look
-
-`tools/look.sh`: the read-only checks the Mac's Claude runs again and again, as one script that can
-be allowed once, so the user stops reading a new pipeline at every prompt. It runs on the Mac (pmset,
-`hc`, the identities' homes); in the container, tests stub those.
-
-### Requirements
-
-- **Changes nothing:** reads and prints only. The one exception is `du`, which appends its reading
-  to a file under `~/.waldo/join/`.
-- **Each subcommand has a Makefile target of the same name**, so `make tabs`, `make sleeps` and so on.
-- **Subcommands:**
-  - `tabs`: the last two non-blank lines of the alice, bob and carol tabs (`hc read <tab>`), and the
-    relay log's latest lines (`~/.waldo/relay/state/relay.log`).
-  - `sleeps [HH:MM]`: sleep, wake and AC/battery changes from `pmset -g log` since a time (today's
-    midnight by default), then who holds sleep off now (`pmset -g assertions`).
-  - `du`: each identity's models/, work/ and store sizes, appended to `~/.waldo/join/code-1-du.txt`
-    with the time, in the format already there, and printed.
-  - `heads FILE`: a file's markdown headings, with line numbers.
-- **Plain bash 3.2** (macOS's), no heredocs inside `$(...)`.
-
-### Open question
-
-- How `tabs` finds the tabs: Herdr's tab ids (t2g, t2h, t2j today) change when a space is rebuilt.
-  By name, if `hc` can look one up; otherwise from a line in `~/.waldo/join/` the Mac keeps.
-
-### Steps
-
-- [ ] **Tests first**, with pmset, hc and the homes stubbed: each subcommand's output on a fixed
-  input, and that nothing but `du`'s file is written.
-- [ ] **`tools/look.sh`** and the four Makefile targets.
-- [ ] **On the Mac** (after /merge): each target once against the running three; then the user
-  allows `tools/look.sh` in the settings.

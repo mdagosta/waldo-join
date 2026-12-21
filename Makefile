@@ -1,4 +1,5 @@
-.PHONY: test rung0 repo-tokens pin yardstick idle slices slices-composes slices-train slices-merge slices-score slices-table drift
+.PHONY: test rung0 repo-tokens pin yardstick idle slices slices-composes slices-train slices-merge slices-score slices-table drift \
+	tabs sleeps du heads
 
 PYTHON = uv run --no-project --with pyyaml==6.0.2 python
 INDEX ?= ../waldo-index
@@ -70,3 +71,20 @@ drift:
 	$(PYTHON) tools/slices.py train $(DRIFT)
 	$(PYTHON) tools/slices.py score $(DRIFT)
 	$(PYTHON) tools/slices.py table $(DRIFT)
+
+# The Mac's read-only checks, tools/look.sh (plans.md, "look"): each tab's last two lines and the relay log's; sleep and wake
+# since a time today (make sleeps SINCE=09:00); a file's headings (make heads FILE=plans.md). du alone writes: its
+# reading, appended to ~/.waldo/join/code-1-du.txt under the time and what's happening (make du NOTE="after the roll").
+# The variables reach it as text, never as shell or make: taken unexpanded, and read from the environment.
+override SINCE := $(value SINCE)
+override NOTE := $(value NOTE)
+override FILE := $(value FILE)
+export SINCE NOTE FILE
+tabs:
+	@tools/look.sh tabs
+sleeps:
+	@tools/look.sh sleeps "$$SINCE"
+du:
+	@tools/look.sh du "$$NOTE"
+heads:
+	@tools/look.sh heads "$$FILE"
