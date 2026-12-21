@@ -57,6 +57,8 @@ shares the GPU, so the soak's rounds run slower while it trains):
 mkdir -p ~/.waldo/baseline/models
 cp ~/.waldo/join/alice/waldo-config.json ~/.waldo/baseline/
 export WALDO_CONFIG=~/.waldo/baseline/waldo-config.json
+# Her budget, not the live level copied with it: her thermostat sets 0 while she's paused or hot.
+waldo config set gpu.throttle "$(jq -r .throttle ~/.waldo/join/waldo-join.json)"
 waldo config set model.root ~/.waldo/baseline/models
 cp -R ~/.waldo/join/alice/models/waldo-code-1-r0004-merge-be3cc33fb133 ~/.waldo/baseline/models/
 waldo model list    # the merge, and nothing else

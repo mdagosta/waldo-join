@@ -523,6 +523,87 @@ class WaldoJoinTest(World):
             alice.thermostat(stop, steps=False)
         self.assertEqual((written, heat.called), (["0.0000"], False))
 
+    # Paused, waldo runs at 0, so the status line and the thermostat's log say 0: a minute logged at the old level would
+    # read as calibration data for a throttle that made no heat (ADR 0005). On AC, the level it had.
+    def test_while_paused_the_throttle_shown_and_logged_is_0(self):
+        alice = self.joiner("alice", None)
+        alice.level, alice.doing, alice.configure, shown, noted = 0.3, "training u0", lambda key, value: None, [], []
+        alice.training.set()
+        stop = unittest.mock.Mock(wait=unittest.mock.Mock(side_effect=[False, False, True]))
+        with unittest.mock.patch("builtins.print"), unittest.mock.patch.object(waldo_join.platform, "system", lambda: "Darwin"), \
+                self.power_source("Battery", "AC"), unittest.mock.patch.object(waldo_join, "heat", return_value=(10.0, None)), \
+                unittest.mock.patch.object(waldo_join, "REPORT", 0), \
+                unittest.mock.patch.object(waldo_join.screen, "note", lambda text, *rest: noted.append(text)), \
+                unittest.mock.patch.object(waldo_join.screen, "status", lambda symbol, action, fields, logged: shown.append(fields)):
+            alice.thermostat(stop)
+        throttles = [field[1] for fields in shown for field in fields if field[0] == 5]
+        self.assertEqual((throttles[0], throttles[-1]), ("throttle 0.00", "throttle 0.30"), throttles)
+        logged = [text for text in noted if text.startswith("thermostat: ")]
+        self.assertEqual(len(logged), 2, noted)
+        self.assertTrue(logged[0].endswith("throttle 0.00") and logged[1].endswith("throttle 0.30"), logged)
+
+    # pmset hung, gone or failing: the last state it read holds, said once till it answers again, and on AC a pass still
+    # starts. A failing pmset prints nothing, which isn't AC.
+    def test_a_pmset_that_hangs_is_missing_or_fails_keeps_the_last_state(self):
+        self.add_run(SEGMENT, self.keys, "  closers: 1\n")
+        self.relay.announce("python", f"runs/{SEGMENT}")
+        alice = self.joiner("alice", None)
+        alice.waldo, alice.configure = [self.waldo], lambda key, value: None
+        alice.sync = lambda page, clone, run, plan, quiet=False: 0
+        alice.run_pass = unittest.mock.Mock(return_value="idle")
+        run, answers, printed = subprocess.run, ["Battery", "hang", "missing", "fails", "AC"], []
+
+        def pmset(command, **options):
+            if command[0] != "pmset":
+                return run(command, **options)
+            answer = answers.pop(0) if answers else "hang"
+            if answer == "hang":
+                self.assertIn("timeout", options, "with no timeout, a hung pmset hangs the joiner")
+                raise subprocess.TimeoutExpired(command, options["timeout"])
+            if answer == "missing":
+                raise FileNotFoundError(2, "No such file or directory", "pmset")
+            if answer == "fails":
+                return run(["sh", "-c", "exit 1"], **options)
+            return subprocess.CompletedProcess(command, 0, f"Now drawing from '{answer} Power'\n", "")
+        with unittest.mock.patch("builtins.print", lambda *args, **options: printed.append(" ".join(map(str, args)))), \
+                unittest.mock.patch.object(waldo_join.platform, "system", lambda: "Darwin"), \
+                unittest.mock.patch.object(waldo_join.subprocess, "run", pmset), \
+                unittest.mock.patch.object(waldo_join.time, "sleep"):
+            self.assertEqual([alice.power() for _ in range(5)], [True, True, True, True, False], "the last state, till it answers")
+            alice.turn(public_key(self.keys["alice"]))
+            alice.run_pass.assert_called_once()
+        said = [line for line in printed if "pmset" in line]
+        self.assertEqual(len(said), 2, printed)
+
+    # A terminal that can't be written to: the throttle is written before the change is said, and the thermostat goes on.
+    def test_a_broken_terminal_on_a_power_change_still_pauses_and_the_thermostat_goes_on(self):
+        alice = self.joiner("alice", None)
+        alice.level, written, noted = 0.5, [], []
+        alice.configure = lambda key, value: written.append(value)
+        stop = unittest.mock.Mock(wait=unittest.mock.Mock(side_effect=[False, False, True]))
+        with unittest.mock.patch("builtins.print", side_effect=OSError(5, "Input/output error")), \
+                unittest.mock.patch.object(waldo_join.platform, "system", lambda: "Darwin"), self.power_source("Battery", "AC"), \
+                unittest.mock.patch.object(waldo_join.screen, "note", lambda text, *rest: noted.append(text)):
+            alice.thermostat(stop, steps=False)
+        self.assertEqual(written, ["0.0000", "0.5000"], "both minutes ran, each writing its throttle at once")
+        self.assertTrue(any("Input/output error" in text for text in noted), noted)
+
+    # A write that raises (waldo gone mid-rebuild) is tried again the next minute, the thermostat still running.
+    def test_a_throttle_write_that_raises_is_tried_again_next_minute(self):
+        alice = self.joiner("alice", None)
+        alice.level, tried = 0.5, []
+
+        def configure(key, value):
+            tried.append(value)
+            if len(tried) == 1:
+                raise FileNotFoundError(2, "No such file or directory", "waldo")
+        alice.configure = configure
+        stop = unittest.mock.Mock(wait=unittest.mock.Mock(side_effect=[False, False, True]))
+        with unittest.mock.patch("builtins.print"), unittest.mock.patch.object(waldo_join.platform, "system", lambda: "Darwin"), \
+                self.power_source("Battery", "Battery"), unittest.mock.patch.object(waldo_join.screen, "note"):
+            alice.thermostat(stop, steps=False)
+        self.assertEqual(tried, ["0.0000", "0.0000"])
+
     def test_the_eta_after_a_pause_counts_only_the_steps_since(self):
         alice = self.joiner("alice", None)
         alice.configure, alice.doing, clock = lambda key, value: None, "training u0", [0.0]

@@ -1036,7 +1036,7 @@ class Joiner:
         self.unit, self.saved, self.key_line, self.checked_update, self.refused = "", False, "", 0.0, None
         self.prepared, self.noted, self.failures, self.errors, self.completed, self.unsent = None, None, 0, 0, None, None
         self.offline, self.battery, self.clock, self.clock_lock = None, False, (time.time(), time.monotonic()), threading.Lock()
-        self.left, self.unanswered, self.power_lock, self.unwritten = set(), [], threading.Lock(), False
+        self.left, self.unanswered, self.power_lock, self.unwritten, self.unread = set(), [], threading.Lock(), False, False
         self.started = subprocess.run(["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
         screen.log.header = f"waldo-join {self.version(self.started)}"
 
@@ -1544,14 +1544,14 @@ class Joiner:
                               capture_output=True, text=True)
         return done.stderr.strip() or f"waldo config set {key} failed" if done.returncode else None
 
-    # Each minute: a sleep, the power, and with a heat reading, a step.
+    # Each minute: a sleep, the power, and with a heat reading, a step. An error is logged and the next minute goes on.
     def thermostat(self, stop, steps=True):
         while not stop.wait(60):
-            self.awake()
-            self.power()
-            if not steps:
-                continue
             try:
+                self.awake()
+                self.power()
+                if not steps:
+                    continue
                 self.reading = heat()
                 self.display()
                 level = self.step(self.reading)
@@ -1561,7 +1561,7 @@ class Joiner:
             changed = level is not None and abs(level - self.level) > 1e-9
             if self.training.is_set() or changed:  # each minute's reading while training, to the log: the calibration data
                 details = f" ({self.reading[2]})" if self.reading and len(self.reading) > 2 else ""
-                screen.note(f"thermostat: {heat_text(self.reading)}{details}, throttle {self.level:.2f}" + (f" -> {level:.2f}" if changed else ""))
+                screen.note(f"thermostat: {heat_text(self.reading)}{details}, throttle {self.throttle():.2f}" + (f" -> {level:.2f}" if changed else ""))
             if changed:
                 self.level = level
                 self.display()
@@ -1584,20 +1584,25 @@ class Joiner:
             level = min(self.budget, max(0.01, level + (step / 2 if where == "cold" else step / 4)))
         return level if level >= 0.01 else 0.0  # waldo takes 0.01 to 1, or 0 to pause
 
+    # The throttle asked of waldo: 0 while paused on battery, so a paused minute isn't logged as the level's heat. Till a
+    # failed write takes, waldo runs where it was, and power() says so each minute.
+    def throttle(self):
+        return 0.0 if self.battery else self.level
+
     # The status line, at most every REPORT seconds and only when it says something new; the first at once.
     def display(self, doing=None, symbol=None):
         self.doing, self.symbol, now = doing or self.doing, symbol or self.symbol, time.monotonic()
         training = self.doing.startswith("training ")
         saved, where = "saved" if self.saved and training else "", self.position() if self.passing else ""
         along = "on battery" if self.battery else self.along if training else ""  # an ETA would mislead while paused
-        shown = (self.symbol, self.doing, where, along, f"{self.level:.2f}", saved)
+        shown = (self.symbol, self.doing, where, along, f"{self.throttle():.2f}", saved)
         if self.reported is not None and (now - self.reported < REPORT or shown == self.shown):
             return
         self.reported, self.shown = now, shown
         self.saved = self.saved and not saved
         action, _, rest = self.doing.partition(" ")
         # What, then where, then when. Each column keeps its width from line to line: a cold reading is "---" where "47C" would be.
-        fields = [(1, rest), (0, where), (2, along, YELLOW) if self.battery else (2, along), (5, f"throttle {self.level:.2f}"),
+        fields = [(1, rest), (0, where), (2, along, YELLOW) if self.battery else (2, along), (5, f"throttle {self.throttle():.2f}"),
                   (4, heat_text(self.reading, "---") if self.reading else "", heat_color(self.reading)),
                   (6, f"next check in {self.next_check - now:.0f}s" if self.next_check > now else ""), (3, saved)]
         logged = [where, self.doing, *(field[1] for field in fields[2:])]
@@ -1630,21 +1635,32 @@ class Joiner:
     # waldo's worker waits, in a pass already running too, held-out scoring (closing) included, and turn() starts no pass.
     # Back on AC, the level it had, and the ETA counts from there. A write that fails is tried again each minute: till it
     # takes, waldo trains on battery, or waits on AC with nothing to raise it. Read each minute by the thermostat and each
-    # turn, so one at a time.
+    # turn, so one at a time. A pmset that hangs, is gone or fails leaves the last state it read, said once till it
+    # answers. The throttle is written before anything is said, so a terminal that can't be written to doesn't keep
+    # training on battery; the status line catches up at its own pace (REPORT).
     def power(self):
         if platform.system() != "Darwin":
             return False
         with self.power_lock:
-            battery = "'Battery Power'" in subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True).stdout
-            if battery != self.battery:
+            try:
+                done = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=10, check=True)
+                battery, failed = "'Battery Power'" in done.stdout, None
+            except (OSError, subprocess.SubprocessError) as error:
+                battery, failed = self.battery, error
+            unread, self.unread = self.unread, failed is not None
+            changed, error = battery != self.battery, None
+            if changed:
                 self.battery, self.unwritten, self.began = battery, True, None
+            if self.unwritten:
+                error = self.configure("gpu.throttle", f"{self.throttle():.4f}")
+                self.unwritten = bool(error)
+            if failed and not unread:
+                say(f"power: pmset failed ({failed}); still taken as on {'battery' if battery else 'AC'} power", "error")
+            if changed:
                 say("on battery power: training paused" if battery else "on AC power: training resumed", "warning" if battery else "online")
                 self.display()
-            if self.unwritten:
-                error = self.configure("gpu.throttle", f"{0.0 if battery else self.level:.4f}")
-                if error:
-                    say(f"power: {error}", "error")
-                self.unwritten = bool(error)
+            if error:
+                say(f"power: {error}", "error")
         return battery
 
     def progress(self, run, plan, records):
