@@ -7,29 +7,13 @@ contributors of mixed speed, slow computers counting, in one series. Rung 0 of t
 merging many contributors are measured on it. What was built or measured is in docs/ (ladder.md,
 pruning.md, experiments/); this file keeps what's still open.
 
-The order (the user, 2026-12-12, changed 2026-12-20): still experimenting, on `--waldo` builds. A
-status update in the openwaldo Slack comes first. Production waits on the epiphyte incubator:
-finish building it and port its apps, then the relay in epiphyte. But waldo's join work goes
-upstream now, as one PR (below), not after the relay runs reliably.
+The order (the user, 2026-12-12): still experimenting, on `--waldo` builds; waldo's join-utils and
+join-diloco stay off waldo's main. A status update in the openwaldo Slack comes first. Production
+waits on the epiphyte incubator: finish building it and port its apps, then the relay in epiphyte;
+only once that relay runs reliably do waldo's branches go to main for real training, likely one PR
+from join-diloco (join-utils is merged into it), with DiLoCo only if it earns its place.
 
-### Next: one upstream PR from join-utils (the work is in waldo)
-
-The user, 2026-12-20: get join-utils to waldo upstream as a PR soon, with join-diloco's DiLoCo work
-in it. One PR, not two: gmk is busy, and one big PR is easier for him to review than two small
-ones. join-utils is already merged into join-diloco (52cc1c8 has 43bc94a, the prune fix), so
-join-utils may just fast-forward to join-diloco.
-
-- [ ] waldo (its plan in waldo's plans.md, `## join-utils`, worked in waldo dev): bring
-  join-diloco into join-utils (`git merge-base --is-ancestor join-utils join-diloco`, then
-  `git merge --ff-only join-diloco` on join-utils), merge waldo's main in, run the tests and
-  /vet-changes, fix the real findings, and write the PR description in join-utils' status section:
-  what join adds, the prune fix, and the DiLoCo merge method (`diloco-nesterov-f32-v1`, momentum
-  0.9, learning rate 0.7) with the experiments so far (diloco-1's merges 3.129, 3.067, 2.995, 2.904
-  on the yardstick, code-5's plain mean 3.139, 3.109, 3.060, 3.012).
-- [ ] The Mac: /container-sync join-utils out of waldo dev, review it, push it to GitHub and open
-  the PR to waldo upstream.
-
-### The prune leak (done; the fix is in waldo)
+### Next: the prune leak (the fix is in waldo)
 
 join prunes each round of a segment once a later merge is agreed, and the segment before once the
 next starts from it (docs/pruning.md). It never prunes an ended segment whole. The day's soak, `du`
