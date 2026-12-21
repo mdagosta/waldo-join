@@ -1036,7 +1036,7 @@ class Joiner:
         self.unit, self.saved, self.key_line, self.checked_update, self.refused = "", False, "", 0.0, None
         self.prepared, self.noted, self.failures, self.errors, self.completed, self.unsent = None, None, 0, 0, None, None
         self.offline, self.battery, self.clock, self.clock_lock = None, False, (time.time(), time.monotonic()), threading.Lock()
-        self.left, self.unanswered = set(), []
+        self.left, self.unanswered, self.power_lock, self.unwritten = set(), [], threading.Lock(), False
         self.started = subprocess.run(["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
         screen.log.header = f"waldo-join {self.version(self.started)}"
 
@@ -1544,10 +1544,13 @@ class Joiner:
                               capture_output=True, text=True)
         return done.stderr.strip() or f"waldo config set {key} failed" if done.returncode else None
 
-    def thermostat(self, stop):
+    # Each minute: a sleep, the power, and with a heat reading, a step.
+    def thermostat(self, stop, steps=True):
         while not stop.wait(60):
             self.awake()
             self.power()
+            if not steps:
+                continue
             try:
                 self.reading = heat()
                 self.display()
@@ -1567,7 +1570,7 @@ class Joiner:
                     say(f"thermostat: {error}", "error")
 
     def step(self, reading):
-        if not self.training.is_set():  # a level stepped while nothing trains means nothing
+        if not self.training.is_set() or self.battery:  # a level stepped while nothing trains means nothing
             return None
         if reading is None or reading[0] < COLD:
             # A paused GPU reads cold or not at all; held at 0, waldo would wait forever.
@@ -1585,7 +1588,8 @@ class Joiner:
     def display(self, doing=None, symbol=None):
         self.doing, self.symbol, now = doing or self.doing, symbol or self.symbol, time.monotonic()
         training = self.doing.startswith("training ")
-        saved, along, where = "saved" if self.saved and training else "", self.along if training else "", self.position() if self.passing else ""
+        saved, where = "saved" if self.saved and training else "", self.position() if self.passing else ""
+        along = "on battery" if self.battery else self.along if training else ""  # an ETA would mislead while paused
         shown = (self.symbol, self.doing, where, along, f"{self.level:.2f}", saved)
         if self.reported is not None and (now - self.reported < REPORT or shown == self.shown):
             return
@@ -1593,7 +1597,7 @@ class Joiner:
         self.saved = self.saved and not saved
         action, _, rest = self.doing.partition(" ")
         # What, then where, then when. Each column keeps its width from line to line: a cold reading is "---" where "47C" would be.
-        fields = [(1, rest), (0, where), (2, along), (5, f"throttle {self.level:.2f}"),
+        fields = [(1, rest), (0, where), (2, along, YELLOW) if self.battery else (2, along), (5, f"throttle {self.level:.2f}"),
                   (4, heat_text(self.reading, "---") if self.reading else "", heat_color(self.reading)),
                   (6, f"next check in {self.next_check - now:.0f}s" if self.next_check > now else ""), (3, saved)]
         logged = [where, self.doing, *(field[1] for field in fields[2:])]
@@ -1622,13 +1626,26 @@ class Joiner:
             subprocess.Popen(["caffeinate", "-s", "-w", str(os.getpid())])
             os.environ["WALDO_JOIN_AWAKE"] = str(os.getpid())
 
+    # On battery nothing builds a model, which isn't worth wearing the battery: training holds at gpu.throttle 0, where
+    # waldo's worker waits, in a pass already running too, held-out scoring (closing) included, and turn() starts no pass.
+    # Back on AC, the level it had, and the ETA counts from there. A write that fails is tried again each minute: till it
+    # takes, waldo trains on battery, or waits on AC with nothing to raise it. Read each minute by the thermostat and each
+    # turn, so one at a time.
     def power(self):
         if platform.system() != "Darwin":
-            return
-        battery = "'Battery Power'" in subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True).stdout
-        if battery and not self.battery:
-            say("on battery power: waldo-join keeps the Mac awake only on AC, so it may sleep; plug it in to keep training", "warning")
-        self.battery = battery
+            return False
+        with self.power_lock:
+            battery = "'Battery Power'" in subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True).stdout
+            if battery != self.battery:
+                self.battery, self.unwritten, self.began = battery, True, None
+                say("on battery power: training paused" if battery else "on AC power: training resumed", "warning" if battery else "online")
+                self.display()
+            if self.unwritten:
+                error = self.configure("gpu.throttle", f"{0.0 if battery else self.level:.4f}")
+                if error:
+                    say(f"power: {error}", "error")
+                self.unwritten = bool(error)
+        return battery
 
     def progress(self, run, plan, records):
         number = max([record["round"] for record in records if isinstance(record.get("round"), int)], default=0)
@@ -1684,20 +1701,24 @@ class Joiner:
         if found and found["prompts"] and isinstance(merge.get("model"), str) and isinstance(merge.get("model_sha256"), str):
             self.chat(merge, found["prompts"], found["mode"])
 
-    # The merge as this machine holds it: a closer's under its name, a fetched one under its name and hash.
+    # The merge as this machine holds it: a closer's under its name, a fetched one under its name and hash. On battery the
+    # prompts wait for AC, as they wait for a merge not fetched yet: waldo would wait at throttle 0, and time out. So do
+    # prompts the Mac was unplugged under, which timed out for that.
     def chat(self, merge, prompts, mode="chat"):
         names = [merge["model"], f"{merge['model']}-{merge['model_sha256'][:12]}"]
         model = next((name for name in names if FILE.fullmatch(name) and (self.home / "models" / name).is_dir()), None)
-        if not model:
+        def later(why):
             self.unanswered = [*self.unanswered, (merge, prompts, mode)][-3:]
-            return screen.note(f"prompts: {merge['model']} isn't on this machine yet; answering them once a pass fetches it")
+            screen.note(f"prompts: {merge['model']} {why}")
+        if not model or self.power():
+            return later("isn't on this machine yet; answering them once a pass fetches it" if not model else "waits for AC power")
         self.training.set()
         try:
             done = self.run_waldo("--json", "model", "chat", model, "--prompts", "--temperature", "0", "--max-tokens", "160",
                                   *(["--raw"] if mode == "raw" else []), timeout=1800,
                                   input="".join(json.dumps(prompt) + "\n" for prompt in prompts), env=dict(os.environ, WALDO_CONFIG=str(self.config)))
         except subprocess.TimeoutExpired:
-            return say("the prompts took over 30 minutes; skipped", "prompt")
+            return later("waits for AC power") if self.power() else say("the prompts took over 30 minutes; skipped", "prompt")
         finally:
             self.training.clear()
         if done.returncode:
@@ -1745,6 +1766,8 @@ class Joiner:
             files = plan["base"].get("files") or {}
             missing = [name for name in files if not target or not (target / name).exists()]
             say("base ready" if not missing else f"base not on the package host yet: {', '.join(missing)}", "ready")
+        if self.power():  # unplugged since the turn began: the forecast waits, and the next turn on AC prepares again
+            return
         level = max(0.01, self.level)
         say(f"preflight: waldo model forecast {following}/run.yaml, at the thermostat's throttle {level:.2f} of {self.budget} ({heat_text(heat())})", "ready")
         with tempfile.TemporaryDirectory() as directory:
@@ -1759,6 +1782,7 @@ class Joiner:
         for run in (page["run"], following):
             good, bad = self.records(clone, run, self.plan(clone, run))
             say(f"{run}: {len(good)} record(s) verified" + (f", {len(bad)} refused: {', '.join(bad)}" if bad else ""), "ready")
+        self.prepared = following
 
     def listed(self, clone, run, public):
         return identity_keys(self.plan(clone, run)).get(self.identity) == public
@@ -1804,9 +1828,8 @@ class Joiner:
         stop = threading.Event()
         self.reading = heat()
         if self.reading is None:
-            say(f"heat isn't readable on this machine, so the thermostat is off; the throttle stays at {self.level:.2f}", "setup")
-        else:
-            threading.Thread(target=self.thermostat, args=(stop,), daemon=True).start()
+            say(f"heat isn't readable on this machine, so the thermostat doesn't step; the throttle stays at {self.level:.2f} on AC power", "setup")
+        threading.Thread(target=self.thermostat, args=(stop, self.reading is not None), daemon=True).start()
         say(f"its log, for you or an agent to follow: {screen.log.path}", "setup")
         self.stay_awake()
         self.power()
@@ -1873,12 +1896,20 @@ class Joiner:
             if self.listed(clone, run, public):
                 plan = self.plan(clone, run)
                 self.merges(clone, run, plan, self.records(clone, run, plan)[0])
+        if where is not None and self.power():  # on battery nothing that builds a model starts: a pass, or the next segment's forecast
+            self.display("waiting for AC power", "→")
+            self.rest(self.wait)
+            return False
+        self.answer()  # prompts that waited for AC, whether or not a pass comes
         if where is None and (page["run"] == self.completed or page["state"] == "finished" and self.listed(clone, page["run"], public)):
             if page["state"] == "finished" and not self.unsent:
-                say(f"{page['run']} is finished, and the series has no segment after it; done", "done")
-                return True
-            self.note(f"waiting for the organizer to announce the segment after {page['run']} that lists {self.identity}")
-            self.display(f"waiting for the segment after {Path(page['run']).name}", "→")
+                if not (self.unanswered and self.power()):
+                    say(f"{page['run']} is finished, and the series has no segment after it; done", "done")
+                    return True
+                self.display("waiting for AC power to answer the last prompts", "→")
+            else:
+                self.note(f"waiting for the organizer to announce the segment after {page['run']} that lists {self.identity}")
+                self.display(f"waiting for the segment after {Path(page['run']).name}", "→")
         elif where is None:
             asked = self.ask_to_join(page, public)
             if asked is True:
@@ -1891,7 +1922,6 @@ class Joiner:
         elif where == "next":
             if self.prepared != page["next"]["run"]:
                 self.prepare(page, clone)
-                self.prepared = page["next"]["run"]
             self.display(f"ready for {Path(page['next']['run']).name}; waiting for {Path(page['run']).name} to finish", "→")
         else:
             plan = self.plan(clone, where)

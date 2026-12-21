@@ -32,7 +32,8 @@ if the series has no plan or turns it down, prints a key line to send the organi
 the organizer's, named by each segment; until one does, waldo's example. It builds its own waldo, installs MLX, routes its pushes
 through the relay for its own process only, and updates itself from this repository's main between
 passes. On AC power it keeps the Mac awake for as long as it runs (`caffeinate -s`), so no
-`caffeinate` in front of it. Its log, `~/.waldo/join/logs/<identity>.log`, holds every line with a time and a source, for
+`caffeinate` in front of it. On battery it pauses: training, closing, prompts and the next
+segment's forecast wait, and the status line says `on battery`, until it's plugged in again. Its log, `~/.waldo/join/logs/<identity>.log`, holds every line with a time and a source, for
 you or an agent to follow. `WALDO=<path>` runs your own waldo build instead.
 
 ## Run the relay

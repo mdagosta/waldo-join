@@ -439,7 +439,7 @@ class WaldoJoinTest(World):
         log = waldo_join.screen.log.path.read_text()
         self.assertEqual(log.count("Could not resolve host"), 8, "join's line, once a pass")
 
-    def test_a_sleep_is_noticed_and_battery_power_warned_of(self):
+    def test_a_sleep_is_noticed(self):
         alice = self.joiner("alice", None)
         printed, wall, clock = [], [1_000_000.0], [50.0]
         with unittest.mock.patch("builtins.print", lambda *args, **options: printed.append(" ".join(map(str, args)))), \
@@ -452,14 +452,153 @@ class WaldoJoinTest(World):
             wall[0], clock[0] = wall[0] + 3 * 3600 + 40 * 60 + 30, clock[0] + 30
             alice.awake()
             alice.awake()
-            for source in ("Now drawing from 'AC Power'\n", "Now drawing from 'Battery Power'\n", "Now drawing from 'Battery Power'\n"):
-                with unittest.mock.patch.object(waldo_join.platform, "system", lambda: "Darwin"), \
-                        unittest.mock.patch.object(waldo_join.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, source, "")):
-                    alice.power()
-        self.assertEqual(len(printed), 2, printed)
+        self.assertEqual(len(printed), 1, printed)
         start, end = (time.strftime("%H:%M", time.localtime(stamp)) for stamp in (1_000_060.0 + 30, 1_000_060.0 + 3 * 3600 + 40 * 60 + 30))
         self.assertIn(f"slept {start}-{end} (3h40m); carrying on", printed[0])
-        self.assertIn("on battery power", printed[1])
+
+    # On battery nothing builds a model: training holds at throttle 0 and no pass starts, to claim or to close; on AC it carries on.
+    def test_on_battery_power_model_building_pauses_and_on_ac_carries_on(self):
+        self.add_run(SEGMENT, self.keys, "  closers: 1\n")
+        self.relay.announce("python", f"runs/{SEGMENT}")
+        alice = self.joiner("alice", None)
+        alice.waldo, alice.level = [self.waldo], 0.3
+        alice.sync = lambda page, clone, run, plan, quiet=False: 0
+        alice.run_pass = unittest.mock.Mock(return_value="idle")
+        run, source, printed, shown = subprocess.run, [""], [], []
+        pmset = lambda command, **options: (subprocess.CompletedProcess(command, 0, source[0], "") if command[0] == "pmset"
+                                            else run(command, **options))
+        throttle = lambda: json.loads(alice.config.read_text())["gpu.throttle"]
+        with unittest.mock.patch("builtins.print", lambda *args, **options: printed.append(" ".join(map(str, args)))), \
+                unittest.mock.patch.object(waldo_join.platform, "system", lambda: "Darwin"), \
+                unittest.mock.patch.object(waldo_join.subprocess, "run", pmset), \
+                unittest.mock.patch.object(waldo_join.time, "sleep"), \
+                unittest.mock.patch.object(waldo_join.screen, "status", lambda symbol, action, fields, logged: shown.append(fields)):
+            public = public_key(self.keys["alice"])
+            source[0] = "Now drawing from 'Battery Power'\n"
+            alice.power()
+            alice.power()
+            self.assertEqual(throttle(), "0.0000", "training holds")
+            alice.training.set()
+            self.assertIsNone(alice.step((30.0, None)), "the thermostat doesn't step while paused")
+            alice.training.clear()
+            alice.turn(public)
+            alice.run_pass.assert_not_called()
+            alice.reported = None
+            alice.display("training u0")
+            self.assertIn((2, "on battery", waldo_join.YELLOW), shown[-1], "in place of the ETA")
+            source[0] = "Now drawing from 'AC Power'\n"
+            alice.turn(public)
+            alice.run_pass.assert_called_once()
+            self.assertEqual(throttle(), "0.3000", "the level it had")
+        said = [line for line in printed if " power: " in line]
+        self.assertEqual(len(said), 2, printed)
+        self.assertTrue(said[0].endswith("on battery power: training paused"), said[0])
+        self.assertTrue(said[1].endswith("on AC power: training resumed"), said[1])
+
+    # pmset's answer, from a list one call at a time, and everything else run as it is.
+    def power_source(self, *sources):
+        run, sources = subprocess.run, list(sources)
+        return unittest.mock.patch.object(waldo_join.subprocess, "run", lambda command, **options: subprocess.CompletedProcess(
+            command, 0, f"Now drawing from '{sources.pop(0)} Power'\n", "") if command[0] == "pmset" else run(command, **options))
+
+    def test_a_throttle_write_that_fails_is_tried_again_next_minute(self):
+        alice = self.joiner("alice", None)
+        alice.level, written, answers = 0.5, [], [None, "waldo: config locked", None]
+        alice.configure = lambda key, value: written.append(value) or answers.pop(0)
+        with unittest.mock.patch("builtins.print"), unittest.mock.patch.object(waldo_join.platform, "system", lambda: "Darwin"), \
+                self.power_source("Battery", "AC", "AC", "AC"):
+            for _ in range(4):
+                alice.power()
+        self.assertEqual(written, ["0.0000", "0.5000", "0.5000"], "held at 0 until a write takes, then left alone")
+
+    # With no heat reading the thermostat doesn't step, but each minute still reads the power, so a pass running pauses.
+    def test_without_a_heat_reading_a_pass_still_pauses_on_battery(self):
+        alice = self.joiner("alice", None)
+        alice.level, written = 0.5, []
+        alice.configure = lambda key, value: written.append(value)
+        alice.training.set()
+        stop = unittest.mock.Mock(wait=unittest.mock.Mock(side_effect=[False, True]))
+        with unittest.mock.patch("builtins.print"), unittest.mock.patch.object(waldo_join.platform, "system", lambda: "Darwin"), \
+                self.power_source("Battery"), unittest.mock.patch.object(waldo_join, "heat", return_value=None) as heat:
+            alice.thermostat(stop, steps=False)
+        self.assertEqual((written, heat.called), (["0.0000"], False))
+
+    def test_the_eta_after_a_pause_counts_only_the_steps_since(self):
+        alice = self.joiner("alice", None)
+        alice.configure, alice.doing, clock = lambda key, value: None, "training u0", [0.0]
+        with unittest.mock.patch("builtins.print"), unittest.mock.patch.object(waldo_join.platform, "system", lambda: "Darwin"), \
+                unittest.mock.patch.object(waldo_join.time, "monotonic", lambda: clock[0]), self.power_source("Battery", "AC"):
+            for at, step in ((0.0, 10), (600.0, 40)):
+                clock[0] = at
+                alice.milestone(f"training/u0 running step {step}/100")
+            alice.power()
+            clock[0] = 4200.0
+            alice.power()
+            for at, step in ((4220.0, 41), (4240.0, 42)):
+                clock[0] = at
+                alice.milestone(f"training/u0 running step {step}/100")
+        self.assertEqual(alice.along, "42% ETA 19m 20s", "58 steps at 20s, not an hour on battery as training time")
+
+    # A merge's prompts run waldo too: on battery they wait for AC, as they wait for a merge not fetched yet.
+    def test_prompts_wait_for_ac_power(self):
+        alice = self.joiner("alice", None)
+        merge, prompts = {"model": "waldo-x-r0000-merge", "model_sha256": "a" * 64}, [{"prompt": "def add("}]
+        (alice.home / "models" / merge["model"]).mkdir(parents=True)
+        alice.run_waldo = unittest.mock.Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        alice.power = lambda: True
+        alice.chat(merge, prompts)
+        self.assertEqual((alice.run_waldo.called, alice.unanswered), (False, [(merge, prompts, "chat")]))
+        alice.power = lambda: False
+        alice.answer()
+        alice.run_waldo.assert_called_once()
+
+    # The series' last merge, seen on battery: its prompts are answered back on AC, before waldo-join is done.
+    def test_prompts_queued_on_battery_are_answered_on_ac_without_a_pass(self):
+        alice = self.joiner("alice", None)
+        merge, prompts = {"model": "waldo-x-r0000-merge", "model_sha256": "a" * 64}, [{"prompt": "def add("}]
+        (alice.home / "models" / merge["model"]).mkdir(parents=True)
+        page = {"run": "runs/x", "state": "finished", "series": "python"}
+        alice.page, alice.clone, alice.segment = lambda: page, lambda page: None, lambda page, clone, public: None
+        alice.listed, alice.rederive = lambda clone, run, public: True, lambda page, clone, run: None
+        alice.plan, alice.records = lambda clone, run: {}, lambda clone, run, plan, at="origin/HEAD": ([], [])
+        alice.merges = lambda clone, run, plan, records: None
+        alice.run_waldo = unittest.mock.Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        power = [True]
+        alice.power = lambda: power[0]
+        alice.chat(merge, prompts)
+        with unittest.mock.patch("builtins.print"), unittest.mock.patch.object(waldo_join.time, "sleep"):
+            self.assertFalse(alice.turn(None), "not done while prompts wait for AC")
+            self.assertFalse(alice.run_waldo.called)
+            power[0] = False
+            self.assertTrue(alice.turn(None))
+        alice.run_waldo.assert_called_once()
+
+    # Unplugged while the prompts run, waldo waits at throttle 0 till the timeout: they wait for AC again, not skipped.
+    def test_prompts_cut_off_by_battery_wait_for_ac_again(self):
+        alice = self.joiner("alice", None)
+        merge, prompts = {"model": "waldo-x-r0000-merge", "model_sha256": "a" * 64}, [{"prompt": "def add("}]
+        (alice.home / "models" / merge["model"]).mkdir(parents=True)
+        alice.run_waldo = unittest.mock.Mock(side_effect=subprocess.TimeoutExpired("waldo", 1800))
+        powers = iter([False, True])
+        alice.power = lambda: next(powers)
+        with unittest.mock.patch("builtins.print") as printed:
+            alice.chat(merge, prompts)
+        self.assertEqual((alice.unanswered, printed.called), ([(merge, prompts, "chat")], False))
+
+    def test_the_next_segments_forecast_waits_for_ac_power(self):
+        alice = self.joiner("alice", None)
+        alice.show = lambda clone, path, at="origin/HEAD": "join:\n  name: x\n" if path == "runs/x/run.yaml" else None
+        alice.pinned, alice.sidecar = "waldo", lambda clone, run: None
+        alice.records = lambda clone, run, plan, at="origin/HEAD": ([], [])
+        alice.run_waldo = unittest.mock.Mock(return_value=subprocess.CompletedProcess([], 0, "", ""))
+        page = {"run": "runs/w", "next": {"run": "runs/x"}}
+        with unittest.mock.patch("builtins.print"):
+            alice.power = lambda: True
+            alice.prepare(page, None)
+            self.assertEqual((alice.run_waldo.called, alice.prepared), (False, None), "tried again next turn")
+            alice.power = lambda: False
+            alice.prepare(page, None)
+        self.assertEqual((alice.run_waldo.call_count, alice.prepared), (1, "runs/x"))
 
     def test_a_mac_stays_awake_on_ac_for_as_long_as_waldo_join_runs(self):
         alice, started = self.joiner("alice", None), []

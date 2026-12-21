@@ -36,6 +36,17 @@ Found:
   drops fields to fit the terminal width (`Screen.status`), so the tabs reported about 20 columns.
   The display was off (pmset: FullWake at 12:35), but the user has left them so many times without
   this; the cause is unknown.
+- From battery-pause's vet, left as is (2026-12-19):
+  - While paused, the status line and the thermostat's log say the level it had ("throttle 0.30"),
+    not 0, so those minutes read as calibration data for a throttle that made no heat (ADR 0005).
+  - `power()` runs pmset with no timeout and outside any try: a missing or hung pmset now stops
+    passes as well as the thermostat thread (`turn()` calls it). Keep the last state on an OSError,
+    and time out.
+  - `power()`'s `display()` can raise on the thermostat thread, outside its try, ending that thread;
+    the thermostat's own `display()` a minute later would do.
+  - docs/experiments/merge-keeps-a-quarter.md copies alice's waldo-config.json to the baseline's
+    home: done while she's paused, it carries `gpu.throttle` 0; add `waldo config set gpu.throttle`
+    after it.
 - "<segment> ends after round N, for dave" shows even when round N was the segment's last anyway
   (live-31, 2026-12-06 20:28).
 - `relay.py next` refuses an absolute `--from` path (`RECORD.fullmatch` on the path as given): from

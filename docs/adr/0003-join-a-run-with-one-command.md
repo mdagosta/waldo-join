@@ -107,7 +107,8 @@ thermostat.
   the CPU's and GPU's from a few macmon samples on a Mac, `/sys/class/thermal`
   on Linux. It steps only while a pass runs, and holds on readings under 20°C,
   which are power-gated parts, not cool ones; where there's no reading it says
-  so and holds the throttle.
+  so and holds the throttle. On a Mac's battery it pauses instead: the throttle
+  at 0, no pass, prompt or forecast started, until it's back on AC.
 - It updates itself: between passes, at most once an hour, it fetches
   `mdagosta/waldo-join` main, runs the new version's `--check`, and only then
   fast-forwards its checkout and execs it with the same arguments, carrying the

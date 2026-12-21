@@ -107,7 +107,11 @@ On 2026-12-17 alice trained on battery for about 50 minutes: `power()` (waldo-jo
 batt` each minute but only warns once, and training carried on. Running a battery down on training
 isn't worth it.
 
-- [ ] **battery-pause**: on battery, pause all model building, and say so (`## battery-pause`).
+- [x] **battery-pause**: on battery, pause all model building, and say so. Training holds at
+  `gpu.throttle` 0 (a pass already running, closing included, waits inside it); no pass, prompt or
+  next segment's forecast starts; `on battery` in yellow on the status line; on AC, the old level.
+- [ ] On the Mac, once the three run it (after main reaches GitHub): unplug for a few minutes while
+  they train, and see each pause and resume.
 
 ### Read-only checks as one script
 
@@ -224,38 +228,3 @@ comes from data/stack-v2-edu-shards-by-language.tsv, numbered in manifest order.
 
 waldo's Mac Claude will send waldo-join's items from waldo's TODO.md (moving to waldo's plans.md on
 md/waldito); they go here, then into the parts above.
-
-## battery-pause
-
-On battery, waldo-join pauses all model building, and on AC it carries on where it was. Training
-on battery isn't worth wearing out the battery (the user, 2026-12-17). Today `power()` (waldo-join)
-reads `pmset -g batt` each minute, from the thermostat and at startup, warns once, and training
-carries on; tests/test_waldo_join.py has a test of that warning.
-
-### Requirements
-
-- **Everything that builds a model pauses:** training, closing (scoring merges), and anything else
-  that runs waldo on the CPU or GPU. Network work (fetching records, shards, packages) can go on.
-- **Training** pauses by holding `gpu.throttle` at 0 (waldo waits between steps; the thermostat's
-  comment on a level of 0). The thermostat doesn't step while paused. Back on AC, the throttle goes
-  back to the level it had, and the thermostat carries on from there.
-- **Closing and the rest** wait before they start while on battery. One already running may finish
-  or pause, whichever is simpler; say which in the code.
-- **The warning**, when the power goes to battery, is just `on battery power: training paused`, in
-  the warning's yellow, once per change. Back on AC, one line saying training resumed.
-- **The status line** shows `on battery` as a field, the way it shows `saved`, in the warning's
-  yellow, in place of the ETA, which would mislead while paused.
-- **Keep what can be kept:** a paused unit keeps its checkpoints and resumes from them. A claim may
-  lapse after `claim_minutes` (480, 8 hours) and go to another identity's computer; that's accepted.
-- **Off macOS** nothing changes.
-
-### Steps
-
-- [ ] **Tests first:** extend the battery test so it fails today: on battery, the throttle is set
-  to 0 and the warning is the new one; on AC again, the old level comes back; the thermostat
-  doesn't step while paused; a close doesn't start while paused.
-- [ ] **Pause training** in `power()` and `step()`.
-- [ ] **Hold closing** and anything else that runs waldo while on battery.
-- [ ] **The status line's field** and the two warnings.
-- [ ] **On the Mac** (after /merge): unplug for a few minutes while the three train, and see each
-  pause and resume.
