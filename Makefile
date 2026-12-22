@@ -1,5 +1,5 @@
 .PHONY: test rung0 repo-tokens pin yardstick idle slices slices-composes slices-train slices-merge slices-score slices-table drift \
-	tabs sleeps du heads
+	tabs sleeps du heads load
 
 PYTHON = uv run --no-project --with pyyaml==6.0.2 python
 INDEX ?= ../waldo-index
@@ -8,6 +8,12 @@ PLAN ?= series/code.yaml
 # The relay needs PyYAML; the helper and the tests are standard library only.
 test:
 	$(PYTHON) -m unittest discover -s tests -v
+
+# The relay at N identities, without GPUs: a series rolled to N at two replicas and one round posted to a local relay,
+# measured as JSON (docs/experiments/relay-at-500.md). Minutes at 500, so not in `make test`; tests/test_load.py runs N=8.
+N ?= 500
+load:
+	$(PYTHON) tools/load.py $(N)
 
 # Rung 0's units (repos by language, or MIXED=N units of every language, dealt by each repo's
 # tokens in TOKENS) and file filter (globs by extension and depth), from code/permissive's manifest

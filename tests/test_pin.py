@@ -1,4 +1,6 @@
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import subprocess
@@ -6,7 +8,43 @@ import sys
 import tempfile
 import unittest
 
+import yaml
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def waldo_join():
+    loader = importlib.machinery.SourceFileLoader("waldo_join", os.path.join(ROOT, "waldo-join"))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("waldo_join", loader))
+    loader.exec_module(module)
+    return module
+
+
+def read(path):
+    with open(os.path.join(ROOT, path)) as file:
+        return file.read()
+
+
+# The code series' plan as staged here for the organizer to sign: each rung pinned to its files and checking as the relay
+# checks it (ADR 0006), the organizer's own keys listed, DiLoCo's merge, and a first rung the series can climb from.
+class StagedPlanTest(unittest.TestCase):
+    def test_the_staged_code_plan_checks_and_pins_its_rungs(self):
+        joiner, plan = waldo_join(), json.loads(read("series/code.yaml"))
+        self.assertEqual(plan["version"], 3)
+        self.assertEqual(len(plan["own"]), 3)
+        self.assertTrue(all(joiner.KEY.fullmatch(key) for key in plan["own"]))
+        self.assertNotIn("provider", plan, "until series/code/provider.json is filled in")
+        self.assertTrue(joiner.climbable(plan["ladder"], "code"))
+        self.assertEqual([(step["rung"], step["rounds"]) for step in plan["ladder"]], [("base-20m", 40), ("base-20m-2", 40)])
+        gates = {}
+        for step in plan["ladder"]:
+            template, files = joiner.rung_files(step, lambda path: read(path) if os.path.exists(os.path.join(ROOT, path)) else None)
+            self.assertEqual(files, {"tokenizer.json": read("series/code/base-20m/tokenizer.json")}, "the same tokenizer, pinned")
+            block = yaml.safe_load(template)["join"]
+            self.assertEqual(block["merge"], {"method": "diloco-nesterov-f32-v1", "momentum": 0.9, "learning_rate": 0.7, "across_segments": True})
+            gates[step["rung"]] = set(block["gates"][0]["heldout_loss_at_most"].values())
+        self.assertEqual(gates, {"base-20m": {3.2}, "base-20m-2": {0.5}}, "the first rung reachable, the second out of reach")
+
 
 
 class PinTest(unittest.TestCase):

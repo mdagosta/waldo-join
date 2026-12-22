@@ -41,7 +41,13 @@ reader re-derives it before joining.
   - `waldo:`, `main` to stamp main's head into each segment, or a commit to hold;
   - `prompts:`, `mode:` and `provider:`, written into each segment's sidecar; left out, the last
     segment's carry over;
-  - `drop:`, identities to leave out of the next segment.
+  - `drop:`, identities to leave out of the next segment;
+  - `own:`, the organizer's own identities' keys: a segment that has any other identity in it gets
+    `replicas: 2`, or more if its source already runs more, so a newcomer's units have a replica to
+    agree with (below, under `admit: anyone`). Otherwise, and without `own`, replicas are as the
+    segment's source has them: the rung's template in a ladder, the last segment outside one. So
+    outside a ladder, a 2 an outsider brought stays after they leave; the organizer writes the next
+    segment by hand to go back (added 2026-12-21, PROTOCOL 3).
 
   A segment runs the rounds its run file schedules, by join's own rule (a gate's extra rounds
   included), and the next one inherits them; there's no `rounds:` in the plan. A run whose gate

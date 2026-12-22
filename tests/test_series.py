@@ -351,6 +351,52 @@ class SeriesTest(World):
         written = self.relay.clone.text("runs/live-2/run.yaml")
         self.assertEqual(list(joiner.identity_keys(joiner.join_block(written))), ["alice"], written)
 
+    # A plan's `own` lists the organizer's own identities' keys; a segment with anyone else in it runs two replicas a unit,
+    # so an outsider's units have one to agree with (ADR 0004). The relay writes it and a reader re-derives the same.
+    def test_an_outsiders_arrival_writes_two_replicas_and_a_reader_derives_the_same(self):
+        self.segment("live-1")
+        own = [self.public("alice"), self.public("bob")]
+        self.plan(own=own)
+        self.merge("live-1", 0)
+        self.request("carol")
+        self.flush()
+        self.relay.rolls()
+        written = self.relay.clone.text("runs/live-2/run.yaml")
+        self.assertEqual(joiner.join_block(written).get("replicas"), "2", written)
+        self.assertEqual(self.rolled(0, own=own)[1], written, "a reader's re-derivation")
+
+    def test_an_own_newcomer_or_a_plan_without_own_leaves_replicas_as_they_were(self):
+        for listed in (True, False):
+            self.setUp()
+            fields = {"own": [self.public(name) for name in ("alice", "bob", "carol")]} if listed else {}
+            self.segment("live-1")
+            self.plan(**fields)
+            self.merge("live-1", 0)
+            self.request("carol")
+            self.flush()
+            self.relay.rolls()
+            written = self.relay.clone.text("runs/live-2/run.yaml")
+            self.assertNotIn("replicas", joiner.join_block(written), (fields, written))
+
+    def test_an_outsider_leaves_more_replicas_than_two_as_they_were(self):
+        self.raw_segment("live-1", self.body("  replicas: 3\n"))
+        own = [self.public("alice"), self.public("bob")]
+        self.plan(own=own)
+        self.merge("live-1", 0)
+        self.request("carol")
+        self.flush()
+        self.relay.rolls()
+        written = self.relay.clone.text("runs/live-2/run.yaml")
+        self.assertEqual(joiner.join_block(written).get("replicas"), "3", written)
+        self.assertEqual(self.rolled(0, own=own)[1], written, "a reader's re-derivation")
+
+    def test_a_plan_whose_own_isnt_a_list_of_keys_is_refused(self):
+        for own in ("anyone", [self.public("alice"), "not a key"], self.public("alice")):
+            files = signed_plan(self.keys["organizer"], "live", own=own)
+            plan, why = joiner.series_plan(files["series/live.yaml"], files["series/live.yaml.sig"], "live")
+            self.assertIsNone(plan, own)
+            self.assertIn("own", why)
+
     def test_an_early_end_keeps_every_decided_round_and_every_gate(self):
         self.segment("live-1", rounds="{pretrain: 3}")
         self.plan()
@@ -524,6 +570,13 @@ class SeriesTest(World):
         self.assertEqual(joiner.place(sidecar), ("r0", 0))
         self.assertEqual(self.relay.clone.text("runs/live-1/tokenizer.json"), '{"rung": "r0"}\n')
         self.assertEqual(self.relay.page("live")["rung"], "r0")
+
+    def test_a_first_segment_with_an_outsider_in_it_runs_two_replicas(self):
+        self.ladder([("r0", 10)], own=[self.public("alice")])
+        self.request("carol")
+        self.flush()
+        text, _ = self.first_segment()
+        self.assertEqual(joiner.join_block(text).get("replicas"), "2", text)
 
     def test_a_rung_whose_gate_passes_climbs_to_the_next_from_the_passing_merge(self):
         self.ladder([("r0", 10), ("r1", 10)])

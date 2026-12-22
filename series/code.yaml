@@ -2,10 +2,15 @@
   "kind": "waldo-join-series",
   "schema": 1,
   "series": "code",
-  "version": 2,
+  "version": 3,
   "organizer": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINNObc0LzmvTbp1BKQovnCr1l3S9mRMCbbwk2P8QnA0p",
   "early": 2,
   "admit": "anyone",
+  "own": [
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJrb/FQPwcbCYjmv0fwr1jrtHKs51RY8wgCGcuTnmxBO",
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMB+rqUeuE4IDEKqm7eD41CribS6vSE2Ke95MUSvp0si",
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOdIW4kbX5O5SbAKOgXBR/wuD+hcXRK+MP3LewoCP//n"
+  ],
   "waldo": "main",
   "mode": "raw",
   "prompts": [
@@ -19,7 +24,18 @@
       "rung": "base-20m",
       "template": {
         "path": "series/code/base-20m/run.yaml",
-        "sha256": "7bc4953033d007e0746a36036329200bb543621c2af3fe6895872ea65a79de71"
+        "sha256": "f30b6d26e563f187c4484c335b723aee7784c45d8701ff491f510be19b36aa89"
+      },
+      "files": {
+        "tokenizer.json": "b3465562fa85b5af38ac55e14d123382837bb5eccb8148cc82b0e217df8eaa55"
+      },
+      "rounds": 40
+    },
+    {
+      "rung": "base-20m-2",
+      "template": {
+        "path": "series/code/base-20m-2/run.yaml",
+        "sha256": "efe433dd47781d80559a10337038e77d52ff1d9314ea2acd0205664ac8ff1f74"
       },
       "files": {
         "tokenizer.json": "b3465562fa85b5af38ac55e14d123382837bb5eccb8148cc82b0e217df8eaa55"

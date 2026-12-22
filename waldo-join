@@ -25,7 +25,7 @@ from pathlib import Path
 NAMESPACE = "waldo-join"
 PACKAGE_NAMESPACE = "waldo-join-package"
 SERIES_NAMESPACE, REQUEST_NAMESPACE = "waldo-join-series", "waldo-join-request"
-PROTOCOL = 2  # the rules this waldo-join follows; a relay's page asking for more means update before the next step (ADR 0004)
+PROTOCOL = 3  # the rules this waldo-join follows; a relay's page asking for more means update before the next step (ADR 0004)
 KEY = re.compile(r"ssh-[a-z0-9-]+ [A-Za-z0-9+/]+=*")
 EMAIL = re.compile(r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~.-]+@[A-Za-z0-9.-]+")
 RECORD = re.compile(r"runs/([a-z0-9][a-z0-9._-]{0,63})/rounds/round-([0-9]{4})/(claims|submissions|merges)/([A-Za-z0-9._-]+)\.yaml")
@@ -558,7 +558,7 @@ def flow_mapping(mapping):
     return "{" + ", ".join(f"{key}: {written(value)}" for key, value in mapping.items()) + "}"
 
 
-def rebased(text, name, base, identities=None, merge=None, rounds=None):
+def rebased(text, name, base, identities=None, merge=None, rounds=None, replicas=None):
     lines = text.splitlines()
     start = next((index for index, line in enumerate(lines) if re.match(r"join:\s*(#.*)?$", line)), None)
     if start is None:
@@ -598,6 +598,8 @@ def rebased(text, name, base, identities=None, merge=None, rounds=None):
         put("merge", [f"{pad}merge: {flow_mapping(merge)}"], named + 1)
     if rounds is not None:
         put("rounds", [f"{pad}rounds: {flow_mapping(rounds)}"], named + 1)
+    if replicas is not None:
+        put("replicas", [f"{pad}replicas: {replicas}"], named + 1)
     if identities is not None:
         put("identities", [f"{pad}identities:"] + [line for identity, key in identities.items()
                                                     for line in (f"{pad}  {plain(identity)}:", f"{pad}    key: {plain(key)}")], end)
@@ -605,11 +607,11 @@ def rebased(text, name, base, identities=None, merge=None, rounds=None):
 
 
 # The next segment's run file, headed by where it came from; full-line comments naming the series' segments described the old one.
-def roll(text, name, base, identities, header, merge=None, rounds=None):
+def roll(text, name, base, identities, header, merge=None, rounds=None, replicas=None):
     old = str(join_block(text).get("name") or "")
     stem = re.sub(r"[0-9]+$", "", old)
     named = re.compile(r"(?<![A-Za-z0-9._-])" + re.escape(stem) + (r"[0-9]+" if stem != old else "") + r"(?![A-Za-z0-9_-])")
-    written = rebased(text, name, base, identities, merge, rounds)
+    written = rebased(text, name, base, identities, merge, rounds, replicas)
     return f"# {header}\n" + "".join(line for line in written.splitlines(keepends=True)
                                      if not (line.lstrip().startswith("#") and old and named.search(line)))
 
@@ -691,13 +693,24 @@ def rolled(last, text, old_sidecar, records, plan, requests, round_number, waldo
         except ValueError:
             return None
         where = (step["rung"], spent)
-    written = roll(source, name, base, identities, f"{name}: rolled by the relay from {path}")
+    replicas = outsider_replicas(plan, identities, source)
+    written = roll(source, name, base, identities, f"{name}: rolled by the relay from {path}", replicas=replicas)
     found = join_block(written)
-    if (found.get("name"), found.get("base"), identity_keys(found)) != (name, base, identities):
+    if (found.get("name"), found.get("base"), identity_keys(found)) != (name, base, identities) or replicas and found.get("replicas") != str(replicas):
         return None  # the run file's layout defeats the rewrite; the organizer writes this segment
     return (f"runs/{name}", written, sidecar_text(name, waldo, plan["prompts"] if plan.get("prompts") is not None else old["prompts"], kept, where),
-            path, coming, {"name": name, "base": base, "identities": identities}, {f"runs/{name}/{file}": content for file, content in files.items()},
+            path, coming, {"name": name, "base": base, "identities": identities, "replicas": replicas},
+            {f"runs/{name}/{file}": content for file, content in files.items()},
             source)
+
+
+# Anyone not the organizer's own (the plan's `own`) gets a replica to agree with: 2 a unit, unless the source runs more.
+# None leaves replicas as the source has them: the rung's template in a ladder, the last segment outside one.
+def outsider_replicas(plan, identities, source):
+    if plan.get("own") is None or all(key in plan["own"] for key in identities.values()):
+        return None
+    had = str(join_block(source).get("replicas") or "")
+    return None if had.isdigit() and int(had) >= 2 else 2
 
 
 def pinned_base(merge):
@@ -768,7 +781,7 @@ def series_plan(text, signature, series, organizer=None):
         return None, "its organizer isn't the key the series was first planned with"
     if not ssh_verify("organizer", key, text.encode(), signature or "", SERIES_NAMESPACE):
         return None, "its signature doesn't verify against its organizer's key"
-    admit, drop, prompts = plan.get("admit", "anyone"), plan.get("drop", []), plan.get("prompts")
+    admit, drop, prompts, own = plan.get("admit", "anyone"), plan.get("drop", []), plan.get("prompts"), plan.get("own", [])
     checks = [isinstance(plan.get("version"), int) and not isinstance(plan.get("version"), bool) and plan["version"] >= 1,
               isinstance(plan.get("early"), int) and not isinstance(plan.get("early"), bool) and plan["early"] >= 1,
               admit == "anyone" or isinstance(admit, list) and all(isinstance(item, str) and KEY.fullmatch(item) for item in admit),
@@ -776,10 +789,11 @@ def series_plan(text, signature, series, organizer=None):
               prompts is None or isinstance(prompts, list) and all(isinstance(item, str) for item in prompts),
               plan.get("mode") in (None, "chat", "raw"), plan.get("provider") is None or bool(REPO_PATH.fullmatch(str(plan["provider"]))),
               isinstance(drop, list) and all(isinstance(item, str) and IDENTITY.fullmatch(item) for item in drop),
+              isinstance(own, list) and all(isinstance(item, str) and KEY.fullmatch(item) for item in own),
               "ladder" not in plan or climbable(plan["ladder"], series)]
     if not all(checks):
-        return None, ("it needs a version and early (each 1 or more), and admit, paused, waldo, prompts, mode, provider and drop as ADR 0004 gives "
-                      "them, and a ladder as ADR 0006 does")
+        return None, ("it needs a version and early (each 1 or more), and admit, paused, waldo, prompts, mode, provider, drop and own as ADR 0004 "
+                      "gives them, and a ladder as ADR 0006 does")
     return plan, None
 
 

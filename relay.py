@@ -243,15 +243,15 @@ def check(read_text, path, record_text, signature):
     return None, f"{run} round {int(round_number)}: {kind[:-1]} {name} by {identity}"
 
 
-# A rolled run file must read back as the last one with only its name, base, identities, merge and rounds changed.
-def rebuilt(old, new, name, base, identities=None, merge=None, rounds=None):
+# A rolled run file must read back as the last one with only its name, base, identities, merge, rounds and replicas changed.
+def rebuilt(old, new, name, base, identities=None, merge=None, rounds=None, replicas=None):
     try:
         original, written = yaml.load(old, Loader=Unique), yaml.load(new, Loader=Unique)
     except yaml.YAMLError as error:
         raise ValueError(f"the run file doesn't read as YAML: {error}") from None
     original["join"].update(name=name, base=base, **({} if identities is None else {"identities": {
         identity: {"key": key} for identity, key in identities.items()}}), **({} if merge is None else {"merge": merge}),
-        **({} if rounds is None else {"rounds": rounds}))
+        **({} if rounds is None else {"rounds": rounds}), **({} if replicas is None else {"replicas": replicas}))
     if written != original:
         raise ValueError("the new run file doesn't read back as the last one renamed and rebased")
 
@@ -489,7 +489,8 @@ class Relay:
             admitted = {identity: request["key"] for identity, request in self.requests(series).items()
                         if identity not in (plan.get("drop") or []) and joiner.admitted(plan, request["key"])}
         identities = {**identities, **{identity: key for identity, key in admitted.items() if identity not in identities}}
-        text = joiner.roll(template, name, None, identities, f"{name}: written by relay.py start from rung {step['rung']} of series/{series}.yaml")
+        text = joiner.roll(template, name, None, identities, f"{name}: written by relay.py start from rung {step['rung']} of series/{series}.yaml",
+                           replicas=joiner.outsider_replicas(plan, identities, template))
         kept = {key: plan[key] for key in ("mode", "provider") if plan.get(key) and plan.get(key) != "chat"}
         waldo = head if plan.get("waldo", "main") == "main" else plan["waldo"]
         sidecar = joiner.sidecar_text(name, waldo, plan.get("prompts") or [], kept, (step["rung"], 0))

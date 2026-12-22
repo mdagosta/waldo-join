@@ -97,8 +97,10 @@ organizer pushes `series/<series>.yaml`, JSON signed with their own key
 Newcomers' waldo-join then signs them up with a signed request, and the relay, once a segment's last
 round is decided, writes and announces the next one with them in it; a newcomer can end a segment
 early, once it has run `early` rounds. `admit` can list keys instead, `paused: true` stops it, and
-`drop` leaves identities out; raise `version` with each change. A rolled segment's first line names
-the merge it came from, and every waldo-join re-derives it before joining, so it can't be edited, and
+`drop` leaves identities out; raise `version` with each change. `own` lists the organizer's own
+identities' keys: a segment with anyone else in it runs `replicas: 2` (or more, if its source does),
+so an outsider's units have a replica to agree with; otherwise replicas are the source's, the rung's
+template or the last segment (ADR 0004). A rolled segment's first line names the merge it came from, and every waldo-join re-derives it before joining, so it can't be edited, and
 says who it adds: `carol joined py-hello-live-8`. A segment the organizer writes, the first or by
 `relay.py next` with the plan paused (never in a laddered series, which the relay rolls), they sign
 too, every file in it: `ssh-keygen -Y sign -f <key> -n waldo-join-series runs/<run>/run.yaml
