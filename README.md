@@ -123,6 +123,19 @@ ended early, the same rung again, its rounds added to `spent:` in `waldo-join.ya
 it waits for a new plan version; the last rung passed, the series is done. Readers re-derive each
 roll, its rung's files included, and join nothing else beside it.
 
+A rung can count tokens instead (PROTOCOL 4: run the relay on it before signing such a plan). A
+rung's tokens are what its decided rounds' merges accepted: each listed unit's `tokens_per_round`,
+once per unit.
+- `"gate_tokens": 268173312` checks its gate at the end of a stage scheduled to bring the rung to
+  that many tokens at full pace. The relay writes each segment's gated stage as the rounds left to
+  get there, so early ends carry the count (`trained:` in `waldo-join.yaml`) and the gate still
+  comes. Units a merge leaves out make the check come short of it (ADR 0006).
+- `"budget_tokens"` in place of `"rounds"` makes the budget tokens too (`spent_tokens:`, and
+  `spent_in: tokens` on the relay's page).
+
+Such a rung's template needs `units`, a `tokens_per_round` in `rounds`, rounds only in the stage
+its gate follows, and plain whole numbers in `rounds`.
+
 The code series' plan and its first rung are staged here, laid out as in the runs repo:
 `series/code.yaml` and `series/code/base-20m/`. `make rung0` writes that rung's units and file
 filter from code/permissive's manifest (`INDEX=` the waldo-index checkout); `make pin PLAN=<runs

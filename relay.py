@@ -42,6 +42,7 @@ MAX_BODY = 1 << 20
 NOT_A_RECORD = "not a record path: runs/<run>/rounds/round-NNNN/{claims,submissions,merges}/<name>.yaml"
 RUSH = 10  # seconds from one commit to a 409's early one; a 409 sooner waits out the rest
 SIGNOFF = re.compile(r"^(.+) <[^<>\s]+>$")
+UNITS = {"spent": "rounds", "spent_tokens": "tokens"}  # a rung's budget, as its sidecar counts it
 WALDO_REPO = "https://github.com/openwaldo/waldo.git"
 
 
@@ -347,10 +348,12 @@ class Relay:
         if not current:
             return None
         repo = re.sub(r"://[^/@]*@", "://", self.clone.url.removesuffix(".git") if "://" in self.clone.url else self.clone.url)
-        rung, spent = waldo_join().place(self.clone.text(f"{current['run']}/waldo-join.yaml"))
+        sidecar = self.clone.text(f"{current['run']}/waldo-join.yaml")
+        rung, spent = waldo_join().place(sidecar)
+        spent_in = None if rung is None else UNITS["spent_tokens" if "spent_tokens" in waldo_join().tally(sidecar) else "spent"]
         return {"series": series, "repo": repo, "relay": self.public, "packages": f"{self.public}/packages",
                 "run": current["run"], "state": current["state"], "next": following, "ends_after": current["ends_after"],
-                "requests": f"{self.public}/requests", "protocol": waldo_join().PROTOCOL, "rung": rung, "spent": spent}
+                "requests": f"{self.public}/requests", "protocol": waldo_join().PROTOCOL, "rung": rung, "spent": spent, "spent_in": spent_in}
 
     def announce(self, series, run):
         if not SERIES.fullmatch(series) or not RUN_DIR.fullmatch(run):
@@ -490,10 +493,11 @@ class Relay:
                         if identity not in (plan.get("drop") or []) and joiner.admitted(plan, request["key"])}
         identities = {**identities, **{identity: key for identity, key in admitted.items() if identity not in identities}}
         text = joiner.roll(template, name, None, identities, f"{name}: written by relay.py start from rung {step['rung']} of series/{series}.yaml",
+                           rounds=joiner.scheduled(template, 0, step["gate_tokens"]) if "gate_tokens" in step else None,
                            replicas=joiner.outsider_replicas(plan, identities, template))
         kept = {key: plan[key] for key in ("mode", "provider") if plan.get(key) and plan.get(key) != "chat"}
         waldo = head if plan.get("waldo", "main") == "main" else plan["waldo"]
-        sidecar = joiner.sidecar_text(name, waldo, plan.get("prompts") or [], kept, (step["rung"], 0))
+        sidecar = joiner.sidecar_text(name, waldo, plan.get("prompts") or [], kept, (step["rung"], joiner.fresh(step)))
         return f"runs/{name}", text, sidecar, {f"runs/{name}/{file}": content for file, content in files.items()}
 
     def series_plan(self, series):
@@ -694,12 +698,13 @@ class Relay:
             return None
         old_sidecar = self.clone.text(f"{last}/waldo-join.yaml")
         if ladder and joiner.decided(records, block, ending):
-            status, step, spent, why = joiner.ladder_step(plan, old_sidecar, end, ending)
+            status, step, counts, why = joiner.ladder_step(plan, old_sidecar, end, ending, *joiner.measured(block, records, ending))
             if status == "done":
                 self.db.execute("UPDATE segments SET state = 'finished' WHERE series = ? AND run = ?", (series, last))
                 return self.say(series, f"{last} passed rung {step['rung']}, the last; the series is done")
             if status == "spent":
-                return self.say(series, f"{last}: rung {step['rung']} spent {spent} of its {step['rounds']} rounds without passing; waiting for a new plan")
+                key, limit = joiner.budget(step)
+                return self.say(series, f"{last}: rung {step['rung']} spent {counts[key]} of its {limit} {UNITS[key]} without passing; waiting for a new plan")
             if not why:
                 try:
                     joiner.rung_files(step, self.clone.text)
@@ -734,9 +739,9 @@ class Relay:
         rung, spent = joiner.place(sidecar)
         was = joiner.place(old_sidecar)[0]
         planned = self.clone.git("log", "-1", "--format=%H", tip, "--", f"series/{series}.yaml")
-        budget = next((step["rounds"] for step in (plan or {}).get("ladder") or [] if step["rung"] == rung), None)
+        key, budget = next((joiner.budget(step) for step in (plan or {}).get("ladder") or [] if step["rung"] == rung), ("spent", None))
         climbed = "" if not rung else f"The rung: {rung}, after {was}'s gate passed.\n" if rung != was else \
-            f"The rung: {rung} again, {spent} of its {budget} rounds spent.\n"
+            f"The rung: {rung} again, {spent} of its {budget} {UNITS[key]} spent.\n"
         message = (f"{run.split('/')[-1]}: rolled from {last.split('/')[-1]}, round {ending}" + (f"; {joiner.names(coming)} joined" if coming else "")
                    + "\n\n" + (f"Ended early, after round {ending}, for {joiner.names(coming)}.\n" if early else "")
                    + f"The plan: series/{series}.yaml at {planned[:12]}.\nThe base: {path}, the merge round {ending} decided.\n" + climbed

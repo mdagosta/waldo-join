@@ -64,7 +64,8 @@ reader re-derives it before joining.
   listed is told so, with the key to send the organizer.
 - **A request ends the segment early.** When a request is admitted during round k, and the segment
   has run at least `early:` rounds, the relay marks it on its page (`ends_after: k`) as ending
-  after round k. Round k
+  after round k. In a ladder whose rung names `gate_tokens`, the tokens the segment trained carry
+  into the next, so early ends can't keep a rung from its gate (ADR 0006, PROTOCOL 4). Round k
   finishes as usual: units in flight train, and its closers close it. Nothing is thrown away, since
   round k+1 can't start before round k is decided, and waldo-join runs join one step at a time
   (`--once`): before each step it reads the page, and once round k is decided it starts no step in

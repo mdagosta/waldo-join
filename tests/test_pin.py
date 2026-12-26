@@ -35,7 +35,9 @@ class StagedPlanTest(unittest.TestCase):
         self.assertTrue(all(joiner.KEY.fullmatch(key) for key in plan["own"]))
         self.assertNotIn("provider", plan, "until series/code/provider.json is filled in")
         self.assertTrue(joiner.climbable(plan["ladder"], "code"))
-        self.assertEqual([(step["rung"], step["rounds"]) for step in plan["ladder"]], [("base-20m", 40), ("base-20m-2", 40)])
+        # Four rounds and forty of six units at 11,173,888 tokens each, the schedule and budget at three identities, in tokens.
+        self.assertEqual([(step["rung"], step.get("gate_tokens"), step.get("budget_tokens"), "rounds" in step) for step in plan["ladder"]],
+                         [("base-20m", 268173312, 2681733120, False), ("base-20m-2", 268173312, 2681733120, False)])
         gates = {}
         for step in plan["ladder"]:
             template, files = joiner.rung_files(step, lambda path: read(path) if os.path.exists(os.path.join(ROOT, path)) else None)
@@ -44,6 +46,15 @@ class StagedPlanTest(unittest.TestCase):
             self.assertEqual(block["merge"], {"method": "diloco-nesterov-f32-v1", "momentum": 0.9, "learning_rate": 0.7, "across_segments": True})
             gates[step["rung"]] = set(block["gates"][0]["heldout_loss_at_most"].values())
         self.assertEqual(gates, {"base-20m": {3.2}, "base-20m-2": {0.5}}, "the first rung reachable, the second out of reach")
+
+    # Early ends cut base-20m's pretrain stage to what's left of its gate_tokens, its other rounds keys kept, as join reads YAML.
+    def test_base_20ms_stage_is_cut_to_whats_left_of_its_gate_tokens(self):
+        joiner, template, pace = waldo_join(), read("series/code/base-20m/run.yaml"), 6 * 11173888
+        base = {"model": "m", "url": "file:///s/code-7/alice/m", "model_sha256": "a" * 64, "files": {"model.safetensors": "a" * 64}}
+        for trained, left in ((0, 4), (2 * pace, 2), (2 * pace + 1, 2), (3 * pace + pace // 2, 1)):
+            rounds = joiner.scheduled(template, trained, 268173312)
+            written = joiner.roll(template, "code-8", base, {"alice": "ssh-ed25519 AAAA"}, "code-8: test", rounds=rounds)
+            self.assertEqual(yaml.safe_load(written)["join"]["rounds"], {"bootstrap_tokens": 16777216, "pretrain": left, "tokens_per_round": 11173888})
 
 
 

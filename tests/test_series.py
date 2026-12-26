@@ -534,15 +534,22 @@ class SeriesTest(World):
     TEMPLATE = ("kind: waldo-model-compose\n# rung {rung}\njoin:\n  closers: 1\n  rounds: {{pretrain: 1}}\n"
                 "  gates:\n    - after: pretrain\n      heldout_loss_at_most:\n        u0: 1.5\n      extra_rounds: 0\n")
 
-    def ladder(self, rungs, version=1, files=None, **fields):
+    # Two units of 100 tokens a round, its gate after a pretrain stage of 4: 800 tokens, as gate_tokens names it.
+    TOKENS = ("kind: waldo-model-compose\n# rung {rung}\njoin:\n  closers: 1\n  rounds: {{pretrain: 4, tokens_per_round: 100}}\n"
+              "  units:\n    u0: {{sources: [a]}}\n    u1: {{sources: [b]}}\n"
+              "  gates:\n    - after: pretrain\n      heldout_loss_at_most:\n        u0: 1.5\n      extra_rounds: 0\n")
+    ACCEPTED = [{"unit": "u0", "identity": "alice", "model_sha256": "a" * 64}, {"unit": "u1", "identity": "alice", "model_sha256": "b" * 64}]
+
+    def ladder(self, rungs, version=1, files=None, each=None, **fields):
         pushed, ladder = {}, []
         for rung, rounds in rungs:
             template = self.TEMPLATE.format(rung=rung)
             kept = {"tokenizer.json": json.dumps({"rung": rung}) + "\n"} if files is None else files.get(rung, {})
             pushed[f"series/live/{rung}/run.yaml"] = template
             pushed.update((f"series/live/{rung}/{name}", text) for name, text in kept.items())
-            ladder.append({"rung": rung, "template": {"path": f"series/live/{rung}/run.yaml", "sha256": sha(template)},
-                           "files": {name: sha(text) for name, text in kept.items()}, "rounds": rounds})
+            step = {"rung": rung, "template": {"path": f"series/live/{rung}/run.yaml", "sha256": sha(template)},
+                    "files": {name: sha(text) for name, text in kept.items()}, **({} if "budget_tokens" in (each or {}) else {"rounds": rounds}), **(each or {})}
+            ladder.append(step)
         self.push(pushed, "templates")
         self.plan(ladder=ladder, version=version, **fields)
 
@@ -631,6 +638,128 @@ class SeriesTest(World):
         self.flush()
         self.assertEqual(self.climbed(), ("runs/live-2", "open", ("r0", 1)))
         self.assertIn("carol", joiner.identity_keys(joiner.join_block(self.relay.clone.text("runs/live-2/run.yaml"))))
+
+    # Steady arrivals end every segment early, after `early` rounds; with gate_tokens, each next segment's pretrain stage is
+    # what's left of the rung's 800 tokens, so the gate still comes once the rung has trained them (live-1's bootstrap round
+    # counts nothing: it's outside the gated stage).
+    def test_early_ends_carry_a_rungs_tokens_so_its_gate_comes_after_gate_tokens_in_all(self):
+        self.TEMPLATE = self.TOKENS
+        self.ladder([("r0", 10), ("r1", 10)], early=2, each={"gate_tokens": 800})
+        self.first_segment()
+        for run, newcomer, left in (("live-1", "carol", 3), ("live-2", "mallory", 1)):
+            self.merge(run, 0, accepted=self.ACCEPTED)
+            self.merge(run, 1, accepted=self.ACCEPTED)
+            self.request(newcomer)
+            self.flush()
+            following = self.climbed()[0]
+            text, sidecar = (self.relay.clone.text(f"{following}/{file}") for file in ("run.yaml", "waldo-join.yaml"))
+            self.assertEqual(joiner.stage_rounds(joiner.join_block(text))["pretrain"], left, following)
+            again = joiner.rolled(f"runs/{run}", self.relay.clone.text(f"runs/{run}/run.yaml"), self.relay.clone.text(f"runs/{run}/waldo-join.yaml"),
+                                  self.relay.records(f"runs/{run}"), json.loads(self.relay.clone.text("series/live.yaml")), self.relay.requests("live"),
+                                  1, "a" * 40, read=self.relay.clone.text)
+            self.assertEqual(again[1:3], (text, sidecar), "a reader's re-derivation")
+        self.merge("live-3", 0, accepted=self.ACCEPTED, gate={"after": "pretrain", "passed": True})
+        self.assertEqual(self.climbed(), ("runs/live-4", "open", ("r1", 0)))
+
+    # A round trains what its merge accepted: a unit once, however many replicas it lists, and a unit left out nothing.
+    def test_a_rungs_tokens_count_each_accepted_unit_once(self):
+        self.TEMPLATE = self.TOKENS
+        self.ladder([("r0", 10), ("r1", 10)], early=2, each={"gate_tokens": 800})
+        self.first_segment()
+        self.merge("live-1", 0, accepted=self.ACCEPTED)
+        self.merge("live-1", 1, accepted=[self.ACCEPTED[0], {**self.ACCEPTED[0], "identity": "bob"}])
+        self.request("carol")
+        self.flush()
+        self.assertEqual(self.climbed()[0], "runs/live-2")
+        self.assertEqual(joiner.tally(self.relay.clone.text("runs/live-2/waldo-join.yaml")), {"spent": 2, "trained": 100})
+        self.assertEqual(joiner.stage_rounds(joiner.join_block(self.relay.clone.text("runs/live-2/run.yaml")))["pretrain"], 4, "700 left")
+
+    # Only units the run file lists count: not a name it doesn't list, one differing in case, an entry without a unit, or
+    # a unit that isn't a name at all, which a round budget's roll mustn't trip over either.
+    def test_a_merges_accepted_counts_only_the_run_files_units(self):
+        self.TEMPLATE = self.TOKENS
+        self.ladder([("r0", 10), ("r1", 10)], early=2, each={"gate_tokens": 800})
+        self.first_segment()
+        self.merge("live-1", 0, accepted=self.ACCEPTED)
+        noise = [{"unit": f"x{index}", "identity": "alice"} for index in range(50)] + [{"unit": "U0"}, {"identity": "alice"}, {"unit": ["u1"]}, "u1"]
+        self.merge("live-1", 1, accepted=[self.ACCEPTED[0]] + noise)
+        self.request("carol")
+        self.flush()
+        self.assertEqual(self.climbed()[0], "runs/live-2")
+        self.assertEqual(joiner.tally(self.relay.clone.text("runs/live-2/waldo-join.yaml")), {"spent": 2, "trained": 100})
+
+    # A budget changing kind converts at the ending segment's pace; with none to convert at, the relay says so, not 0.
+    def test_a_budget_changing_kind_without_a_pace_is_refused(self):
+        tokens, rounds = {"ladder": [{"rung": "r0", "budget_tokens": 10 ** 9}]}, {"ladder": [{"rung": "r0", "rounds": 100}]}
+        for plan, sidecar in ((tokens, "rung: r0\nspent: 25\n"), (rounds, "rung: r0\nspent_tokens: 16200\n")):
+            status, _, _, why = joiner.ladder_step(plan, sidecar, None, 1, 0, 0)
+            self.assertEqual(status, "refused", plan)
+            self.assertIn("no units and tokens_per_round to convert at", why)
+        self.assertEqual(joiner.ladder_step(tokens, "rung: r0\nspent_tokens: 5\n", None, 1, 0, 0)[0], "again", "nothing to convert")
+
+    # A token rung's rounds are written back whole, so each must be a whole number YAML and waldo-join read the same.
+    def test_a_token_rungs_rounds_are_plain_whole_numbers(self):
+        self.TEMPLATE = self.TOKENS.replace("pretrain: 4,", "pretrain: 4, bootstrap_tokens: 16_777_216,")
+        self.ladder([("r0", 10)], each={"gate_tokens": 800})
+        with self.assertRaisesRegex(ValueError, "series/live/r0/run.yaml's rounds aren't all plain whole numbers"):
+            self.first_segment()
+
+    def test_the_first_segments_stage_is_cut_to_gate_tokens(self):
+        self.TEMPLATE = self.TOKENS
+        self.ladder([("r0", 10)], each={"gate_tokens": 600})
+        text, sidecar = self.first_segment()
+        self.assertEqual(joiner.stage_rounds(joiner.join_block(text))["pretrain"], 3)
+        self.assertEqual(joiner.tally(sidecar), {"spent": 0, "trained": 0})
+        self.assertEqual((self.relay.page("live")["spent"], self.relay.page("live")["spent_in"]), (0, "rounds"))
+
+    def test_a_sidecars_counts_are_ascii_digits(self):
+        self.assertEqual(joiner.tally("rung: r0\nspent: ²\ntrained: 12\n"), {"trained": 12})
+        self.assertEqual(joiner.place("rung: r0\nspent: ²\n"), (None, None))
+
+    # A gate checked and failed counts the rung's tokens from nothing again, so the next segment runs the whole stage.
+    def test_a_failed_gate_starts_the_rungs_tokens_again(self):
+        self.TEMPLATE = self.TOKENS
+        self.ladder([("r0", 10), ("r1", 10)], each={"gate_tokens": 800})
+        self.first_segment()
+        for round_number in range(4):
+            self.merge("live-1", round_number, accepted=self.ACCEPTED)
+        self.merge("live-1", 4, accepted=self.ACCEPTED, gate={"after": "pretrain", "passed": False})
+        self.assertEqual(self.climbed(), ("runs/live-2", "open", ("r0", 5)))
+        self.assertEqual(joiner.tally(self.relay.clone.text("runs/live-2/waldo-join.yaml")), {"spent": 5, "trained": 0})
+        self.assertEqual(joiner.stage_rounds(joiner.join_block(self.relay.clone.text("runs/live-2/run.yaml")))["pretrain"], 4)
+
+    # A token budget runs out at the same sum of tokens trained whatever a round trains: three identities' six units of 100
+    # tokens, or 500's 250 units, each segment ending early after two rounds.
+    def test_a_token_budget_runs_out_at_the_same_sum_at_any_pace(self):
+        plan, found = {"ladder": [{"rung": "r0", "budget_tokens": 100000}]}, {}
+        for pace in (6 * 100, 250 * 100):
+            sidecar, rounds = "rung: r0\nspent_tokens: 0\n", 0
+            while True:
+                status, _, counts, _ = joiner.ladder_step(plan, sidecar, None, 1, pace, 2 * pace)
+                rounds += 2
+                if status == "spent":
+                    break
+                sidecar = f"rung: r0\nspent_tokens: {counts['spent_tokens']}\n"
+            self.assertTrue(100000 <= counts["spent_tokens"] < 100000 + 2 * pace, counts)
+            found[pace] = rounds
+        self.assertEqual(found, {600: 168, 25000: 4})
+
+    # A sidecar from before a budget moved to tokens counts its rounds at the ending segment's pace, and the other way.
+    def test_a_rungs_spent_carries_across_a_change_of_budget(self):
+        tokens, rounds = {"ladder": [{"rung": "r0", "budget_tokens": 10 ** 9}]}, {"ladder": [{"rung": "r0", "rounds": 100}]}
+        self.assertEqual(joiner.ladder_step(tokens, "rung: r0\nspent: 25\n", None, 1, 600, 1200)[2], {"spent_tokens": 25 * 600 + 1200})
+        self.assertEqual(joiner.ladder_step(rounds, "rung: r0\nspent_tokens: 16200\n", None, 1, 600, 1200)[2], {"spent": 27 + 2})
+
+    def test_a_rung_that_spends_its_token_budget_says_so_in_tokens(self):
+        self.TEMPLATE = self.TOKENS
+        self.ladder([("r0", None), ("r1", None)], each={"budget_tokens": 400})
+        self.first_segment()
+        for round_number in range(4):
+            self.merge("live-1", round_number, accepted=self.ACCEPTED)
+        self.merge("live-1", 4, accepted=self.ACCEPTED, gate={"after": "pretrain", "passed": False})
+        with unittest.mock.patch("builtins.print") as printed:
+            self.assertEqual(self.climbed()[0], "runs/live-1")
+        self.assertIn("rung r0 spent 800 of its 400 tokens without passing; waiting for a new plan", str(printed.call_args_list))
 
     def test_a_rung_whose_files_dont_match_the_plan_doesnt_roll(self):
         self.ladder([("r0", 10), ("r1", 10)])
@@ -758,6 +887,29 @@ class SeriesTest(World):
             self.assertIsNone(joiner.series_plan(texts["series/live.yaml"], texts["series/live.yaml.sig"], "live")[0], name)
         texts = signed_plan(self.keys["organizer"], "live", ladder=[good])
         self.assertIsNotNone(joiner.series_plan(texts["series/live.yaml"], texts["series/live.yaml.sig"], "live")[0])
+
+    # gate_tokens and budget_tokens are whole numbers of tokens above 0; a step's budget is rounds or tokens, not both.
+    def test_a_ladders_tokens_are_whole_numbers_and_one_budget(self):
+        good = {"rung": "r0", "template": {"path": "series/live/r0/run.yaml", "sha256": "a" * 64}, "files": {}, "rounds": 1}
+        tokens = {key: value for key, value in good.items() if key != "rounds"}
+        for name, step in {"gate 0": {**good, "gate_tokens": 0}, "gate true": {**good, "gate_tokens": True}, "gate text": {**good, "gate_tokens": "800"},
+                           "budget 0": {**tokens, "budget_tokens": 0}, "both budgets": {**good, "budget_tokens": 800}, "no budget": tokens}.items():
+            texts = signed_plan(self.keys["organizer"], "live", ladder=[step])
+            self.assertIsNone(joiner.series_plan(texts["series/live.yaml"], texts["series/live.yaml.sig"], "live")[0], name)
+        for step in ({**good, "gate_tokens": 800}, {**tokens, "budget_tokens": 8000, "gate_tokens": 800}):
+            texts = signed_plan(self.keys["organizer"], "live", ladder=[step])
+            self.assertIsNotNone(joiner.series_plan(texts["series/live.yaml"], texts["series/live.yaml.sig"], "live")[0], step)
+
+    # Counting a rung's tokens needs its units and each unit's tokens a round; placing its gate needs one stage to cut.
+    def test_a_token_rungs_template_names_units_a_pace_and_one_gated_stage(self):
+        for name, template in {"no pace": self.TOKENS.replace(", tokens_per_round: 100", ""),
+                               "no units": self.TOKENS.replace("  units:\n    u0: {{sources: [a]}}\n    u1: {{sources: [b]}}\n", ""),
+                               "two stages": self.TOKENS.replace("pretrain: 4,", "pretrain: 4, posttrain: 1,")}.items():
+            self.setUp()
+            self.TEMPLATE = template
+            self.ladder([("r0", 10)], each={"gate_tokens": 800})
+            with self.assertRaisesRegex(ValueError, "series/live/r0/run.yaml can't count tokens", msg=name):
+                self.first_segment()
 
 if __name__ == "__main__":
     unittest.main()

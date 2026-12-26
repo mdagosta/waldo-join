@@ -29,7 +29,8 @@
       "files": {
         "tokenizer.json": "b3465562fa85b5af38ac55e14d123382837bb5eccb8148cc82b0e217df8eaa55"
       },
-      "rounds": 40
+      "gate_tokens": 268173312,
+      "budget_tokens": 2681733120
     },
     {
       "rung": "base-20m-2",
@@ -40,7 +41,8 @@
       "files": {
         "tokenizer.json": "b3465562fa85b5af38ac55e14d123382837bb5eccb8148cc82b0e217df8eaa55"
       },
-      "rounds": 40
+      "gate_tokens": 268173312,
+      "budget_tokens": 2681733120
     }
   ]
 }

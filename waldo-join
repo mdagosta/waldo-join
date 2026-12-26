@@ -25,7 +25,7 @@ from pathlib import Path
 NAMESPACE = "waldo-join"
 PACKAGE_NAMESPACE = "waldo-join-package"
 SERIES_NAMESPACE, REQUEST_NAMESPACE = "waldo-join-series", "waldo-join-request"
-PROTOCOL = 3  # the rules this waldo-join follows; a relay's page asking for more means update before the next step (ADR 0004)
+PROTOCOL = 4  # the rules this waldo-join follows; a relay's page asking for more means update before the next step (ADR 0004)
 KEY = re.compile(r"ssh-[a-z0-9-]+ [A-Za-z0-9+/]+=*")
 EMAIL = re.compile(r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~.-]+@[A-Za-z0-9.-]+")
 RECORD = re.compile(r"runs/([a-z0-9][a-z0-9._-]{0,63})/rounds/round-([0-9]{4})/(claims|submissions|merges)/([A-Za-z0-9._-]+)\.yaml")
@@ -351,14 +351,26 @@ def sidecar(text):
             "provider": provider if isinstance(provider, str) and REPO_PATH.fullmatch(provider) else None}
 
 
-# A laddered segment's rung, and the rung's decided rounds before it (ADR 0006); (None, None) outside a ladder.
+# A laddered segment's rung, and what the rung spent before it, in rounds or tokens as its budget is (ADR 0006); (None,
+# None) outside a ladder.
 def place(text):
+    try:
+        rung = sidecar_fields(text).get("rung")
+    except ValueError:
+        return None, None
+    counts = tally(text)
+    spent = counts.get("spent_tokens", counts.get("spent"))
+    return (rung, spent) if isinstance(rung, str) and IDENTITY.fullmatch(rung) and spent is not None else (None, None)
+
+
+# A laddered segment's counts as its sidecar keeps them: spent (rounds) or spent_tokens, and trained, the tokens toward a
+# gate_tokens gate since its last check (gate-on-tokens); each only if there as a whole number.
+def tally(text):
     try:
         found = sidecar_fields(text)
     except ValueError:
-        return None, None
-    rung, spent = found.get("rung"), str(found.get("spent", ""))
-    return (rung, int(spent)) if isinstance(rung, str) and IDENTITY.fullmatch(rung) and spent.isdigit() else (None, None)
+        return {}
+    return {key: int(found[key]) for key in ("spent", "spent_tokens", "trained") if re.fullmatch(r"[0-9]+", str(found.get(key, "")))}
 
 
 def number(value):
@@ -642,21 +654,73 @@ def rung_files(step, read):
         raise ValueError(f"{path} gates no stage it has rounds for, so its rung could never pass")
     if "base" in block or "identities" in block:
         raise ValueError(f"{path} names a base or identities, which each segment gets for itself")
+    counted = [stage for stage, count in stage_rounds(block).items() if count]
+    if ("gate_tokens" in step or "budget_tokens" in step) and not (measured(block, [], -1)[0] and counted == list(gate_rounds(template))):
+        raise ValueError(f"{path} can't count tokens: it needs units, rounds' tokens_per_round, and rounds in its gated stage alone")
+    if "gate_tokens" in step and not all(re.fullmatch(r"[0-9]+", str(value)) for value in block["rounds"].values()):
+        raise ValueError(f"{path}'s rounds aren't all plain whole numbers, as a segment's are written back")
     return template, files
 
 
-# Where a laddered series goes after a segment ends on round_number (ADR 0006): (status, rung, spent, why).
-# next: the next rung; again: the same rung; done: the last rung passed; spent: its budget is; refused: why says.
-def ladder_step(plan, old_sidecar, end, round_number):
-    rung, spent = place(old_sidecar)
+# A ladder step's budget as (the sidecar's key, its limit): tokens if it names budget_tokens, else rounds (gate-on-tokens).
+def budget(step):
+    return ("spent_tokens", step["budget_tokens"]) if "budget_tokens" in step else ("spent", step["rounds"])
+
+
+# A rung's counts as its first segment's sidecar starts them: nothing spent, and nothing trained toward a gate_tokens gate.
+def fresh(step):
+    return {budget(step)[0]: 0, **({"trained": 0} if "gate_tokens" in step else {})}
+
+
+# A segment's pace and what its decided rounds through round_number trained (gate-on-tokens): (tokens a round, tokens).
+# A round trains each unit its merge accepted tokens_per_round; a bootstrap round, a round 0 without a base, is outside
+# the stages a gate counts, and a unit counts once however many replicas it had.
+def measured(block, records, round_number):
+    rounds, units = block.get("rounds"), block.get("units")
+    per_unit = str(rounds.get("tokens_per_round", "")) if isinstance(rounds, dict) else ""
+    if not per_unit.isdigit() or not isinstance(units, dict):
+        return 0, 0
+    accepted = 0
+    for earlier in range(0 if block.get("base") else 1, round_number + 1):
+        merge = decided(records, block, earlier)
+        listed = merge.get("accepted") if merge and isinstance(merge.get("accepted"), list) else []
+        accepted += len({unit["unit"] for unit in listed if isinstance(unit, dict) and isinstance(unit.get("unit"), str) and unit["unit"] in units})
+    return len(units) * int(per_unit), accepted * int(per_unit)
+
+
+# A rung's segment rounds with its gated stage cut to what's left of gate_tokens at its units' pace, at least a round.
+def scheduled(template, trained, gate_tokens):
+    block = join_block(template)
+    rounds = {key: int(value) for key, value in block["rounds"].items()}  # rung_files: each a plain whole number
+    pace, stage = len(block["units"]) * rounds["tokens_per_round"], next(iter(gate_rounds(template)))
+    rounds[stage] = max(1, -(-(gate_tokens - trained) // pace))
+    return rounds
+
+
+# Where a laddered series goes after a segment ends on round_number (ADR 0006): (status, rung, counts, why), counts as
+# the next segment's sidecar keeps them. next: the next rung; again: the same rung; done: the last rung passed; spent: its
+# budget is; refused: why says. pace and tokens are the segment's, from measured(): a token budget or gate counts them.
+def ladder_step(plan, old_sidecar, end, round_number, pace=0, tokens=0):
+    rung, had = place(old_sidecar)[0], tally(old_sidecar)
     names = [step["rung"] for step in plan["ladder"]]
     if rung not in names:
         return "refused", None, None, f"its waldo-join.yaml names no rung of the plan's ladder ({rung or 'none'})"
-    index, spent = names.index(rung), spent + round_number + 1
+    index, step = names.index(rung), plan["ladder"][names.index(rung)]
+    key, limit = budget(step)
+    other = "spent" if key == "spent_tokens" else "spent_tokens"
+    if key not in had and had.get(other) and not pace:
+        return "refused", None, None, (f"rung {rung}'s budget is in {'tokens' if key == 'spent_tokens' else 'rounds'} now, and the segment "
+                                       "ending has no units and tokens_per_round to convert at")
+    if key == "spent_tokens":  # a sidecar from before the budget was in tokens counts its rounds at this segment's pace
+        spent = had.get("spent_tokens", had.get("spent", 0) * pace) + tokens
+    else:
+        spent = had.get("spent", had.get("spent_tokens", 0) // pace if pace else 0) + round_number + 1
     if end and end[0] == round_number and not end[2]:  # its every gate passed
-        return ("done", plan["ladder"][index], spent, None) if index + 1 == len(names) else ("next", plan["ladder"][index + 1], 0, None)
-    step = plan["ladder"][index]
-    return ("spent" if spent >= step["rounds"] else "again"), step, spent, None
+        return ("done", step, {key: spent}, None) if index + 1 == len(names) else ("next", plan["ladder"][index + 1], fresh(plan["ladder"][index + 1]), None)
+    # A gate checked and failed starts the count again; an early end carries what its rounds trained into the next segment.
+    trained = 0 if end and end[0] == round_number else had.get("trained", 0) + tokens
+    counts = {key: spent, **({"trained": trained} if "gate_tokens" in step else {})}
+    return ("spent" if spent >= limit else "again"), step, counts, None
 
 
 # The segment after `last` as the relay writes it and every reader re-derives it (ADRs 0004, 0006); None if it can't end there.
@@ -684,22 +748,25 @@ def rolled(last, text, old_sidecar, records, plan, requests, round_number, waldo
     source, files, where = text, beside(last, text, read or (lambda path: None)), None
     if files is None:
         return None  # the run file names a file that isn't beside it
+    rounds = None
     if plan.get("ladder"):
-        status, step, spent, _ = ladder_step(plan, old_sidecar, end, round_number)
+        status, step, counts, _ = ladder_step(plan, old_sidecar, end, round_number, *measured(block, records, round_number))
         if status not in ("next", "again") or read is None:
             return None
         try:
             source, files = rung_files(step, read)
         except ValueError:
             return None
-        where = (step["rung"], spent)
+        where = (step["rung"], counts)
+        rounds = scheduled(source, counts["trained"], step["gate_tokens"]) if "gate_tokens" in step else None
     replicas = outsider_replicas(plan, identities, source)
-    written = roll(source, name, base, identities, f"{name}: rolled by the relay from {path}", replicas=replicas)
+    written = roll(source, name, base, identities, f"{name}: rolled by the relay from {path}", rounds=rounds, replicas=replicas)
     found = join_block(written)
-    if (found.get("name"), found.get("base"), identity_keys(found)) != (name, base, identities) or replicas and found.get("replicas") != str(replicas):
+    if (found.get("name"), found.get("base"), identity_keys(found)) != (name, base, identities) or replicas and found.get("replicas") != str(replicas) \
+            or rounds and stage_rounds(found) != stage_rounds({"rounds": rounds}):
         return None  # the run file's layout defeats the rewrite; the organizer writes this segment
     return (f"runs/{name}", written, sidecar_text(name, waldo, plan["prompts"] if plan.get("prompts") is not None else old["prompts"], kept, where),
-            path, coming, {"name": name, "base": base, "identities": identities, "replicas": replicas},
+            path, coming, {"name": name, "base": base, "identities": identities, "replicas": replicas, "rounds": rounds},
             {f"runs/{name}/{file}": content for file, content in files.items()},
             source)
 
@@ -725,7 +792,7 @@ def pinned_base(merge):
 def sidecar_text(name, waldo, prompts, kept, where=None):
     return (f"# waldo-join's, beside run.yaml: everyone in {name} runs this waldo, and sees these prompts answered after each merge.\n"
             f"waldo: {waldo}\n" + "".join(f"{key}: {quoted(value)}\n" for key, value in kept.items())
-            + (f"rung: {where[0]}\nspent: {where[1]}\n" if where else "")
+            + (f"rung: {where[0]}\n" + "".join(f"{key}: {value}\n" for key, value in where[1].items()) if where else "")
             + "prompts:\n" + "".join(f"  - {quoted(prompt)}\n" for prompt in prompts))
 
 
@@ -797,15 +864,19 @@ def series_plan(text, signature, series, organizer=None):
     return plan, None
 
 
-# A plan's ladder: rungs by name, once each, each a template under series/<series>/, its files beside it, and a budget of rounds.
+# A plan's ladder: rungs by name, once each, each a template under series/<series>/, its files beside it, and a budget of rounds
+# or of tokens (budget_tokens), and gate_tokens if its gate comes by the tokens it has trained (gate-on-tokens).
 def climbable(ladder, series):
+    whole = lambda value: isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
     def rung(step):
-        template, files, rounds = step.get("template"), step.get("files", {}), step.get("rounds")
+        template, files = step.get("template"), step.get("files", {})
         return isinstance(step.get("rung"), str) and bool(IDENTITY.fullmatch(step["rung"])) and isinstance(template, dict) \
             and isinstance(template.get("path"), str) and bool(REPO_PATH.fullmatch(template["path"])) and template["path"].startswith(f"series/{series}/") \
             and SHA256.fullmatch(str(template.get("sha256"))) is not None and isinstance(files, dict) \
             and all(FILE.fullmatch(name) and name not in ("run.yaml", "waldo-join.yaml") and SHA256.fullmatch(str(digest)) for name, digest in files.items()) \
-            and isinstance(rounds, int) and not isinstance(rounds, bool) and rounds >= 1
+            and ("rounds" in step) != ("budget_tokens" in step) and whole(step.get("rounds", step.get("budget_tokens"))) \
+            and ("gate_tokens" not in step or whole(step["gate_tokens"]))
     return isinstance(ladder, list) and bool(ladder) and all(isinstance(step, dict) and rung(step) for step in ladder) \
         and len({step["rung"] for step in ladder}) == len(ladder)
 
