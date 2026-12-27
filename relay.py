@@ -14,6 +14,7 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import json
+import math
 import os
 import re
 import shutil
@@ -38,6 +39,7 @@ SERIES = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 RECORD = re.compile(r"^runs/([a-z0-9][a-z0-9._-]{0,63})/rounds/round-([0-9]{4})/(claims|submissions|merges)/([A-Za-z0-9._-]+)\.yaml$")
 KINDS = {"claims": "waldo-join-claim", "submissions": "waldo-join-submission", "merges": "waldo-join-merge"}
+KEPT_ROUNDS = 2  # rounds before the last decided one whose packages stay, for hand merges and a look back (docs/pruning.md)
 MAX_BODY = 1 << 20
 NOT_A_RECORD = "not a record path: runs/<run>/rounds/round-NNNN/{claims,submissions,merges}/<name>.yaml"
 RUSH = 10  # seconds from one commit to a 409's early one; a 409 sooner waits out the rest
@@ -613,10 +615,10 @@ class Relay:
             self.clone.fetch()
         self.ended.update(runs)
 
-    # As join prunes each identity's copies: a package only rounds before a segment's last decided one name, and once
-    # the segment is finished, all but the merge it ended on. A file no record names, an upload ahead of its record, stays, and
-    # so does every segment's base, announced or not: one pushed ahead of its announcement builds on it. A segment is read
-    # again only once its directory or its state changes.
+    # As join prunes each identity's copies: a package only rounds more than KEPT_ROUNDS before a segment's last decided one
+    # name, and once the segment is finished, all but its last two rounds and the merge it ended on. A file no record names,
+    # an upload ahead of its record, stays, and so does every segment's base, announced or not: one pushed ahead of its
+    # announcement builds on it. A segment is read again only once its directory or its state changes.
     def prune(self):
         if not self.packages:
             return
@@ -661,12 +663,14 @@ class Relay:
         last = joiner.last_decided(records, block)
         end = joiner.segment_end(text, records) if state == "finished" else None
         final = end[1] if end else joiner.decided(records, block, last) if last is not None else None
+        # A finished segment keeps the round it ended on and the one before, not a straggler's after it.
+        ended = end[0] if end else last
+        window = (ended - 1, ended) if state == "finished" and last is not None else (last - KEPT_ROUNDS, math.inf) if last is not None else None
         for record in records:
             digests = [digest for digest in (record.get("files") or {}).values() if isinstance(digest, str) and SHA256.fullmatch(digest)] \
                 if isinstance(record.get("files"), dict) else []
             round_number = joiner.number(record.get("round"))
-            done = last is not None and round_number is not None and round_number < last
-            if record is not final and (done or state == "finished" and last is not None):
+            if record is not final and window is not None and (round_number is None or not window[0] <= round_number <= window[1]):
                 stale.update((digest, series) for digest in digests)
             else:
                 kept.update(digests)
@@ -986,7 +990,8 @@ def write_next(args, organizer):
     if not head:
         sys.exit(f"relay: can't read main's head from {args.waldo_repo}")
     try:
-        merge = os.path.relpath(os.path.abspath(args.merge), os.path.abspath(args.to)) if os.path.exists(args.merge) else args.merge
+        tail = "/".join(Path(os.path.abspath(args.merge)).parts[-6:])  # in any clone of the runs repo: its runs/<run>/rounds/... part
+        merge = tail if RECORD.fullmatch(tail) else args.merge
         run, text, sidecar, was, files = organizer.branch(args.series, merge, head, args.name, args.step, args.rounds) if args.command == "branch" \
             else organizer.following(args.series, merge, head, args.name)
     except ValueError as error:
@@ -1062,13 +1067,13 @@ def main():
     commands.add_parser("finish", help="mark a series' current segment finished").add_argument("series")
     writing = commands.add_parser("next", help="write the segment after a series' last, based on one of its merges, for review")
     writing.add_argument("series")
-    writing.add_argument("--from", dest="merge", required=True, help="the merge record: runs/<run>/rounds/round-NNNN/merges/<identity>.yaml")
+    writing.add_argument("--from", dest="merge", required=True, help="the merge record: runs/<run>/rounds/round-NNNN/merges/<identity>.yaml, or its path in any clone")
     writing.add_argument("--name", help="the new segment's run name; the last one's, its number one up, by default")
     writing.add_argument("--to", default=".", help="the organizer's clone of the runs repo; the current directory by default")
     writing.add_argument("--waldo-repo", default=WALDO_REPO, help="stamp this repo's main head as the segment's waldo")
     branching = commands.add_parser("branch", help="write an experiment's arm: a segment of another series from any segment's last decided merge, for review")
     branching.add_argument("series", help="the arm's series, not a laddered one")
-    branching.add_argument("--from", dest="merge", required=True, help="the merge record: runs/<run>/rounds/round-NNNN/merges/<identity>.yaml")
+    branching.add_argument("--from", dest="merge", required=True, help="the merge record: runs/<run>/rounds/round-NNNN/merges/<identity>.yaml, or its path in any clone")
     branching.add_argument("--name", required=True, help="the arm's run name")
     branching.add_argument("--merge", dest="step", help="join's merge step, '{method: diloco-nesterov-f32-v1, momentum: 0.9, learning_rate: 0.7}'; "
                            "the plain mean without it")

@@ -167,7 +167,7 @@ class WaldoJoinTest(World):
         self.assertRegex(dave.rederive({"series": "python"}, clone, f"runs/{following}") or "", "doesn't re-derive", "an identity no request signed")
 
     def test_a_segment_marked_to_end_early_starts_nothing_past_its_round_and_newer_rules_mean_update_first(self):
-        self.add_run(SEGMENT, self.keys, "  closers: 1\n")
+        self.add_run(SEGMENT, self.keys, "  closers: 1\n  rounds: {pretrain: 2}\n")
         self.relay.announce("python", f"runs/{SEGMENT}")
         alice = self.joiner("alice", None)
         public = public_key(self.keys["alice"])
@@ -182,7 +182,7 @@ class WaldoJoinTest(World):
             self.relay.db.execute("UPDATE segments SET ends_after = 0")
         with unittest.mock.patch("builtins.print"):
             self.assertFalse(alice.turn(public))
-            self.assertIn("ends after round 1/1, for carol", alice.noted)
+            self.assertIn("ends after round 1/3, for carol", alice.noted)
             updates = []
             alice.update = lambda: updates.append(1)
             with unittest.mock.patch.object(waldo_join, "PROTOCOL", 0):
@@ -190,6 +190,25 @@ class WaldoJoinTest(World):
                 alice.turn(public)
         self.assertEqual(updates, [1], "an update at once, then every 5 minutes")
         self.assertIn("follows rules newer than this waldo-join's", alice.noted)
+
+    # A newcomer waiting as the segment's last round is decided doesn't end it early: it ended there anyway (live-31).
+    def test_a_segment_marked_to_end_after_its_last_round_is_shown_as_ended(self):
+        self.add_run(SEGMENT, self.keys, "  closers: 1\n")
+        self.relay.announce("python", f"runs/{SEGMENT}")
+        alice = self.joiner("alice", None)
+        alice.run_pass = lambda *args: self.fail("no step in a segment that ended")
+        self.signed(f"runs/{SEGMENT}/rounds/round-0000/claims/close-1.yaml", {"kind": "waldo-join-claim", "schema": 1, "run": SEGMENT,
+                                                                             "round": 0, "slot": "close-1", "attempt": 1, "identity": "alice"}, "alice")
+        self.signed(f"runs/{SEGMENT}/rounds/round-0000/merges/alice.yaml", {"kind": "waldo-join-merge", "schema": 1, "run": SEGMENT,
+                                                                           "round": 0, "identity": "alice", "model_sha256": "a" * 64}, "alice")
+        os.makedirs(os.path.join(self.tmp, "seed", "series", "python", "requests"))
+        self.add_file("series/python/requests/dave.yaml", "{}\n")
+        with self.relay.lock:
+            self.relay.db.execute("UPDATE segments SET ends_after = 0")
+        with unittest.mock.patch("builtins.print"):
+            self.assertFalse(alice.turn(public_key(self.keys["alice"])))
+        self.assertIn(f"{SEGMENT} ended after round 1/1; waiting for the segment after it", alice.noted)
+        self.assertNotIn("for dave", alice.noted)
 
     # join would take an edited run file as a new run from round 0, and the relay takes none of its records: no pass starts.
     def test_a_segment_edited_after_its_rounds_began_starts_nothing(self):
@@ -833,6 +852,44 @@ class WaldoJoinTest(World):
             alice.thermostat(stop)
         self.assertEqual(written, ["0.0100"], "from a pause, the least waldo takes, not 0.0075")
 
+    # The main thread's power() can pause for battery between the thermostat's step and its write: the write is what's
+    # asked of waldo now, 0, not the level stepped on AC.
+    def test_a_pause_between_the_thermostats_step_and_its_write_holds(self):
+        alice = self.joiner("alice", None)
+        alice.budget, alice.level, written = 0.4, 0.2, []
+        alice.configure = lambda key, value: written.append(value)
+        alice.training.set()
+        stepped = alice.step
+        alice.step = lambda reading: (stepped(reading), alice.power())[0]  # on AC when it steps, on battery by the write
+        stop = unittest.mock.Mock(wait=unittest.mock.Mock(side_effect=[False, True]))
+        with unittest.mock.patch("builtins.print"), unittest.mock.patch.object(waldo_join.platform, "system", lambda: "Darwin"), \
+                self.power_source("AC", "Battery"), unittest.mock.patch.object(waldo_join, "heat", return_value=(40.0, None)):
+            alice.thermostat(stop)
+        self.assertEqual(written, ["0.0000", "0.0000"], "paused on battery, whatever the thermostat stepped to")
+        self.assertAlmostEqual(alice.level, 0.21, msg="the level stepped to, for AC")
+
+    # A stepped write waldo refuses is tried again each minute by power(), as a paused one is; one that raises (waldo gone
+    # mid-rebuild) is logged, and the thermostat goes on to check the power the next minute.
+    def test_a_stepped_write_that_fails_or_raises_is_tried_again_next_minute(self):
+        for failure in ("waldo: config locked", FileNotFoundError(2, "No such file or directory", "waldo")):
+            with self.subTest(failure):
+                alice = self.joiner("alice", None)
+                alice.budget, alice.level, written, answers = 0.4, 0.2, [], [failure, None]
+
+                def configure(key, value):
+                    written.append(value)
+                    answer = answers.pop(0)
+                    if isinstance(answer, Exception):
+                        raise answer
+                    return answer
+                alice.configure = configure
+                alice.training.set()
+                stop = unittest.mock.Mock(wait=unittest.mock.Mock(side_effect=[False, False, True]))
+                with unittest.mock.patch("builtins.print"), unittest.mock.patch.object(waldo_join.platform, "system", lambda: "Darwin"), \
+                        self.power_source("AC", "AC"), unittest.mock.patch.object(waldo_join, "heat", side_effect=[(40.0, None), None]):
+                    alice.thermostat(stop)
+                self.assertEqual(written, ["0.2100", "0.2100"], "the refused level written again the next minute")
+
     def test_the_thermostat_holds_on_a_cold_reading_or_with_nothing_training(self):
         alice = self.joiner("alice", None)
         alice.level, written = 0.25, []
@@ -1156,6 +1213,11 @@ class WaldoJoinTest(World):
         self.assertEqual(waldo_join.sidecar(yaml.safe_dump({"waldo": "4504189", "prompts": nasty})), {"waldo": "4504189", "prompts": nasty, "mode": "chat", "provider": None},
                          "PyYAML's own style: the list at column 0, its escapes")
         self.assertEqual(waldo_join.sidecar('prompts: [\n  "What is 2+2?",\n  "Name a color"\n]\n')["prompts"], ["What is 2+2?", "Name a color"])
+        self.assertEqual(waldo_join.sidecar('prompts:\n  ["What is 2+2?",\n   "Name a color"]\nmode: raw\n'),
+                         {"waldo": None, "prompts": ["What is 2+2?", "Name a color"], "mode": "raw", "provider": None}, "a flow list on the line after its key")
+        self.assertEqual(waldo_join.sidecar('prompts:\n  # two\n\n  ["a", "b"]\n')["prompts"], ["a", "b"], "past blank lines and comments, as YAML reads it")
+        self.assertEqual(waldo_join.join_block("join:\n  rounds:\n    # five\n\n    {pretrain: 5}\n  replicas: 2\n"),
+                         {"rounds": {"pretrain": "5"}, "replicas": "2"}, "past blank lines and comments, as YAML reads it")
         for bad in ('waldo: "abc\n', 'prompts:\n  - "\\x4"\n', 'prompts:\n  - "\\q"\n'):
             with self.assertRaises(ValueError):
                 waldo_join.sidecar(bad)
@@ -1390,6 +1452,20 @@ class WaldoJoinTest(World):
             alice.answer()
         self.assertEqual(alice.run_waldo.call_count, 1, "answered once the next pass fetched it, and only once")
         self.assertEqual(alice.run_waldo.call_args.args[3], f"{merge['model']}-{'d' * 12}", "fetched, a merge is kept under its name and hash")
+
+    # An answer of blank lines or indentation is shown as what it is, not as nothing; a real answer keeps its indentation.
+    def test_a_prompts_answer_shows_whitespace_as_what_it_is(self):
+        self.assertEqual(waldo_join.shown(""), ["(nothing)"])
+        self.assertEqual(waldo_join.shown("\n\n\n"), ["(3 blank lines)"])
+        self.assertEqual(waldo_join.shown("\n"), ["(1 blank line)"])
+        self.assertEqual(waldo_join.shown(" \t\n"), ["(only whitespace: ' \\t\\n')"])
+        self.assertEqual(waldo_join.shown("\n    if n < 2:\n        return n\n\n"), ["    if n < 2:", "        return n"])
+        alice = self.joiner("alice", None)
+        (alice.home / "models" / "m").mkdir(parents=True)
+        alice.run_waldo = unittest.mock.Mock(return_value=subprocess.CompletedProcess([], 0, json.dumps({"prompt": "fn main() {\n", "result": {"text": "\n\n"}}) + "\n", ""))
+        with unittest.mock.patch("builtins.print") as printed:
+            alice.chat({"model": "m", "model_sha256": "d" * 64}, ["fn main() {\n"])
+        self.assertIn("(2 blank lines)", str(printed.call_args_list))
 
     def test_the_segment_just_left_is_looked_at_once_more_for_its_last_merge(self):
         alice = self.joiner("alice", None)

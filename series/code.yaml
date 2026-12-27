@@ -14,9 +14,9 @@
   "waldo": "main",
   "mode": "raw",
   "prompts": [
-    "def fibonacci(n):\n",
-    "package main\n\nimport \"fmt\"\n\nfunc main() {\n",
-    "fn main() {\n",
+    "def fibonacci(n):\n    if n",
+    "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tfmt.Println(",
+    "fn main() {\n    println!(",
     "export function debounce("
   ],
   "ladder": [

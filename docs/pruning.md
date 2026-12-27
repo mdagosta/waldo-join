@@ -65,6 +65,12 @@ directories go, except its final merge, which stays in the store (step 4).
   segment stay flat; ended segments don't, which is plans.md's "The prune leak".
 
 
+- [x] The relay keeps the last two rounds (2026-12-25): it deletes only what rounds more than two
+  before a segment's last decided one name, so the last decided round and the two before it stay,
+  for a hand merge or a straggler's look back. A finished segment keeps its last two rounds, units
+  and merges, and the merge it ended on; a straggler's round after that goes (`KEPT_ROUNDS`,
+  relay.py). Join's half is waldo's (join-etc).
+
 ## Open
 
 - Whether to keep every round's merge in the store instead of each segment's final one (about

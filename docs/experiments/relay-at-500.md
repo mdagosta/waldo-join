@@ -26,11 +26,12 @@ with two replicas, 1006 records taken and none refused, and the round decided.
 | Batch commits for the round | 3: 500 claims in 2.3 s, 500 submissions in 2.7 s, the closing (6) in 0.08 s |
 | Batch commit for the 497 requests | 1, 1.9 s |
 | The roll to load-2 (`Relay.rolls`) | 2.7 s; the run file is 58 KB |
-| The runs repo's growth in a round | 2012 files (each record and its `.sig`), 517 KiB loose, 2 commits more |
+| The runs repo's growth in a round | 2012 files (each record and its `.sig`), 517 KiB, mostly in packs; 3 commits, one a batch |
 | The relay's reader pass, cold (`Relay.records`) | 45 s for 1006 records, one `ssh-keygen` each |
 | `decided()` / `rolled()` over the round | 1.2 ms / 67 ms |
 
-Where a record's 51 ms goes, timed apart (scratch script, the same machine):
+Where a record's 51 ms goes, timed apart by a scratch script on the same machine (`make load`
+doesn't reproduce this split):
 - 39 ms: reading the run file. `check()` calls `run_plan()` for every record, which parses the
   whole 58 KB run file with PyYAML. It scales with N: 8 ms at 100 identities, 39 ms at 500, 77 ms
   at 1000.
@@ -99,7 +100,7 @@ The fixes are later topics, not this branch.
    - *Fix:* the same cache cuts it to about 6 s at 500 (1006 × 6 ms). Beyond that, check signatures before taking
      the lock: `check()` only reads the repo, and the blob ids key `self.checked`.
 4. **The run file grows with N, once a segment.** It is 58 KB at 500, and with early ends that is
-   about two a day. It is a small cost next to the round's records, and fine for now. *Fix, if it
+   4-6 a day. It is a small cost next to the round's records, and fine for now. *Fix, if it
    matters:* list identities once, in the series' requests, and let the segment name only the
    ones dropped and the ones added.
 

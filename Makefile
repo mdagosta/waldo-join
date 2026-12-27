@@ -1,5 +1,5 @@
 .PHONY: test rung0 repo-tokens pin yardstick idle slices slices-composes slices-train slices-merge slices-score slices-table drift \
-	tabs sleeps du heads load
+	tabs sleeps du heads load flaky
 
 PYTHON = uv run --no-project --with pyyaml==6.0.2 python
 INDEX ?= ../waldo-index
@@ -9,8 +9,18 @@ PLAN ?= series/code.yaml
 test:
 	$(PYTHON) -m unittest discover -s tests -v
 
+# A flaky test: `make test` up to TIMES times, stopping at the first that fails, its output in FLAKY_LOG; then
+# grep -B2 -A25 '^FAIL\|^ERROR' on it.
+TIMES ?= 20
+FLAKY_LOG ?= $(or $(TMPDIR),/tmp)/waldo-join-flaky.log
+flaky:
+	@for time in $$(seq $(TIMES)); do \
+		$(MAKE) -s test > $(FLAKY_LOG) 2>&1 || { echo "make test failed on run $$time of $(TIMES): $(FLAKY_LOG)"; exit 1; }; \
+		echo "run $$time passed"; \
+	done; echo "all $(TIMES) runs passed"
+
 # The relay at N identities, without GPUs: a series rolled to N at two replicas and one round posted to a local relay,
-# measured as JSON (docs/experiments/relay-at-500.md). Minutes at 500, so not in `make test`; tests/test_load.py runs N=8.
+# measured as JSON (docs/experiments/relay-at-500.md). Minutes at 500, so not in `make test`; tests/test_load.py runs N=7.
 N ?= 500
 load:
 	$(PYTHON) tools/load.py $(N)

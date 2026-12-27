@@ -5,7 +5,7 @@
 
 A local relay on sqlite and a scratch runs repo, as the tests' World sets them up, with N fresh ed25519 keys. The
 organizer's own three (j001-j003, the plan's `own`) start the series in load-1; the other N-3 sign up with join requests;
-load-1's one round is closed, and the relay rolls load-2 with all N at replicas: 2. Then one round of N/2 units: each
+load-1's one round is closed, and the relay rolls load-2 with all N at replicas: 2. Then one round of N/2 units (rounded up): each
 identity claims one replica and submits it, and three closers close it, every record posted to the relay as a joiner's
 push would. Prints what it measured, as JSON; seconds are wall-clock on this machine.
 """
@@ -81,7 +81,7 @@ def closing(run, base, model, accepted):
 
 def kib(repo):
     counted = dict(line.split(": ") for line in git(repo, "count-objects", "-v").splitlines())
-    return int(counted["size"]) + int(counted["size-pack"])
+    return {"loose": int(counted["size"]), "packed": int(counted["size-pack"])}
 
 
 def measure(n):
@@ -118,7 +118,7 @@ def run(n, tmp):
     git(tmp, "clone", "-q", runs, seed)
     plan = json.dumps({"kind": "waldo-join-series", "schema": 1, "series": "load", "version": 1, "organizer": public["organizer"],
                        "early": 2, "admit": "anyone", "own": [public[name] for name in names[:OWN]], "waldo": "main"}, indent=2) + "\n"
-    units = [f"u{number:03d}" for number in range(1, n // 2 + 1)]
+    units = [f"u{number:03d}" for number in range(1, (n + 1) // 2 + 1)]  # an odd N: the last unit has one replica
     files = {"series/load.yaml": plan, "series/load.yaml.sig": sign(plan, keys["organizer"], joiner.SERIES_NAMESPACE),
              "runs/load-1/run.yaml": run_file("load-1", {name: public[name] for name in names[:OWN]}, units)}
     for path, text in files.items():
@@ -165,9 +165,9 @@ def run(n, tmp):
     report["roll"] = {"seconds": round(seconds, 2), "identities": len(joiner.identity_keys(block)), "replicas": block.get("replicas")}
 
     # load-2's round 0: a claim and a submission from each identity, a unit's two replicas by two of them, then the closing.
-    before, rounds = kib(runs), "runs/load-2/rounds/round-0000"
+    before, commits, rounds = kib(runs), int(git(runs, "rev-list", "--count", "main")), "runs/load-2/rounds/round-0000"
     claims, submissions = [], []
-    for index, name in enumerate(names[:len(units) * 2]):
+    for index, name in enumerate(names):
         unit, replica = units[index // 2], index % 2 + 1
         digest = f"{index:064x}"
         claims.append((f"{rounds}/claims/{unit}-{replica}.yaml", name, record("claim", "load-2", name, stage="pre-training",
@@ -176,7 +176,7 @@ def run(n, tmp):
             "submission", "load-2", name, stage="pre-training", unit=unit, model=f"load-2-r0000-{unit}-{name}",
             url=f"file:///s/load-2/{name}/load-2-r0000-{unit}-{name}", model_sha256=digest, files={"model.safetensors": digest},
             tokens=11173888, plan_sha256="")))
-    accepted_units = [{"unit": units[index // 2], "identity": names[index], "model_sha256": f"{index:064x}"} for index in range(0, len(units) * 2, 2)]
+    accepted_units = [{"unit": units[index // 2], "identity": names[index], "model_sha256": f"{index:064x}"} for index in range(0, n, 2)]
     by_kind, refused = {}, 0
     for kind, batch in (("claims", claims), ("submissions", submissions), ("closing", closing("load-2", FIRST, SECOND, accepted_units))):
         for path, identity, text in batch:
@@ -190,7 +190,7 @@ def run(n, tmp):
     report["flushes"] = flushes
     listed = git(runs, "ls-tree", "-r", "--name-only", "main", "--", rounds + "/").splitlines()
     report["repo"] = {"round_files": len(listed), "kib_before": before, "kib_after": kib(runs),
-                      "commits": int(git(runs, "rev-list", "--count", "main"))}
+                      "round_commits": int(git(runs, "rev-list", "--count", "main")) - commits}
 
     # One reader pass over the round, from nothing cached: every record's signature, the decision, the next segment.
     counted, verify = [0], relay.verify
@@ -210,9 +210,11 @@ def run(n, tmp):
     report["reader"] = {"records_seconds": round(seconds, 2), "signature_checks": counted[0], "decided": merge is not None,
                         "decided_seconds": round(decided_seconds, 4), "rolled_seconds": round(rolled_seconds, 4), "rolls_on": following is not None}
 
-    # What each record pays, one at a time, inside the relay's lock: a fetch, loading waldo-join again, reading the run file.
-    report["per_record"] = {"fetch_seconds": round(timed(clone.fetch)[1], 4), "waldo_join_load_seconds": round(timed(relay.waldo_join)[1], 4),
+    # What each record pays, one at a time, inside the relay's lock: a fetch and reading the run file. Loading waldo-join is
+    # once a relay process (relay.waldo_join is cached), timed here from its file.
+    report["per_record"] = {"fetch_seconds": round(timed(clone.fetch)[1], 4),
                             "run_file_read_seconds": round(timed(relay.run_plan, written)[1], 4), "run_file_bytes": len(written)}
+    report["waldo_join_load_seconds"] = round(timed(relay.waldo_join.__wrapped__)[1], 4)
     return report
 
 

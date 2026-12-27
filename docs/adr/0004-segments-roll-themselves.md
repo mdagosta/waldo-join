@@ -1,6 +1,8 @@
 # ADR 0004: Segments roll themselves
 
-Status: proposed
+Status: built (2026-12-05, 9f238a7): the relay rolls segments from the signed plan and join
+requests (relay.py `roll`), and every reader re-derives them (waldo-join's `rolled`). The open
+questions below are still open.
 - Date: 2026-12-04
 
 ## Context
@@ -114,8 +116,10 @@ reader re-derives it before joining.
   in a segment it can't follow. A client from before `PROTOCOL` doesn't look, so this rollout
   still rests on the hourly self-update. How a segment is written is one of these rules: readers
   re-derive it byte for byte, since comparing meaning would trust waldo-join's small YAML reader to
-  see what join sees. A change to it raises `PROTOCOL`, and a machine keeps the segments it has
-  re-derived through a self-update, so the segment in flight isn't checked again by the new rule.
+  see what join sees. A change to it raises `PROTOCOL` (PROTOCOL 5: that reader reads quoted keys, a
+  space before a colon, and a flow collection past blank lines as join does), and a machine keeps
+  the segments it has re-derived through a self-update, so the segment in flight isn't checked again
+  by the new rule.
 - **Nothing changes in waldo.** join still sees an ordinary run file per segment, pinned by its
   hash in every record.
 

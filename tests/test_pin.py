@@ -1,6 +1,4 @@
 import hashlib
-import importlib.machinery
-import importlib.util
 import json
 import os
 import subprocess
@@ -11,13 +9,8 @@ import unittest
 import yaml
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-
-
-def waldo_join():
-    loader = importlib.machinery.SourceFileLoader("waldo_join", os.path.join(ROOT, "waldo-join"))
-    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("waldo_join", loader))
-    loader.exec_module(module)
-    return module
+sys.path.insert(0, ROOT)
+from relay import waldo_join  # noqa: E402
 
 
 def read(path):
@@ -34,6 +27,7 @@ class StagedPlanTest(unittest.TestCase):
         self.assertEqual(len(plan["own"]), 3)
         self.assertTrue(all(joiner.KEY.fullmatch(key) for key in plan["own"]))
         self.assertNotIn("provider", plan, "until series/code/provider.json is filled in")
+        self.assertFalse([prompt for prompt in plan["prompts"] if prompt.endswith("\n")], "mid-line, so the model goes on with code, not a blank line")
         self.assertTrue(joiner.climbable(plan["ladder"], "code"))
         # Four rounds and forty of six units at 11,173,888 tokens each, the schedule and budget at three identities, in tokens.
         self.assertEqual([(step["rung"], step.get("gate_tokens"), step.get("budget_tokens"), "rounds" in step) for step in plan["ladder"]],
@@ -46,6 +40,13 @@ class StagedPlanTest(unittest.TestCase):
             self.assertEqual(block["merge"], {"method": "diloco-nesterov-f32-v1", "momentum": 0.9, "learning_rate": 0.7, "across_segments": True})
             gates[step["rung"]] = set(block["gates"][0]["heldout_loss_at_most"].values())
         self.assertEqual(gates, {"base-20m": {3.2}, "base-20m-2": {0.5}}, "the first rung reachable, the second out of reach")
+
+    # `make rung0` writes base-20m alone, so base-20m-2 is kept to it by hand: the same run but for its gate.
+    def test_the_second_rung_is_the_first_but_for_its_gate(self):
+        first, second = (yaml.safe_load(read(f"series/code/{rung}/run.yaml")) for rung in ("base-20m", "base-20m-2"))
+        for run in (first, second):
+            del run["join"]["gates"]
+        self.assertEqual(second, first)
 
     # Early ends cut base-20m's pretrain stage to what's left of its gate_tokens, its other rounds keys kept, as join reads YAML.
     def test_base_20ms_stage_is_cut_to_whats_left_of_its_gate_tokens(self):

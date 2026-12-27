@@ -1,8 +1,10 @@
+import argparse
 import hashlib
 import json
 import os
 import sqlite3
 import subprocess
+import tempfile
 import unittest.mock
 
 from test_relay import World, git, relay, setUpModule, sign  # noqa: F401 (setUpModule runs here too)
@@ -88,48 +90,48 @@ class SeriesTest(World):
             files.update({path: text, path + ".sig": sign(text, self.keys["alice"])})
         self.push(files, f"round {round_number}")
 
-    # As join prunes each identity's copies: a package only rounds before the last decided one name goes, and once the
-    # segment is finished, everything but its final merge. A file no record names yet, an upload ahead of its
-    # record, stays.
-    def test_the_relay_prunes_packages_only_earlier_rounds_name(self):
-        self.segment("live-1")
+    # The last decided round's packages and the two rounds' before it stay, for hand merges and a straggler's look back
+    # (plans.md, "Keep the last two rounds"); once the segment is finished, its last two rounds' units and merges. A file
+    # no record names yet, an upload ahead of its record, stays.
+    def test_the_relay_keeps_the_last_decided_round_and_the_two_before_it(self):
+        self.segment("live-1", rounds="{pretrain: 4}")
         rounds = "runs/live-1/rounds/round-{:04d}/submissions/u0-alice.yaml"
-        for round_number, digest in ((0, "4" * 64), (1, "5" * 64)):
+        for round_number in range(4):
+            digest = f"{round_number + 4:x}" * 64
             record = {"kind": "waldo-join-submission", "schema": 1, "run": "live-1", "round": round_number, "unit": "u0", "identity": "alice",
                       "model": f"u0-{round_number}", "url": f"file:///s/live-1/alice/u0-{round_number}", "model_sha256": digest,
                       "files": {"model.safetensors": digest}}
             text = json.dumps(record, indent=2) + "\n"
             path = rounds.format(round_number)
             self.push({path: text, path + ".sig": sign(text, self.keys["alice"])})
-        for round_number in (0, 1):
+        for round_number in range(4):
             self.merge("live-1", round_number, files={"model.safetensors": f"{round_number:x}" * 64, "config.json": "c" * 64})
-        held = ["0" * 64, "1" * 64, "4" * 64, "5" * 64, "c" * 64, "e" * 64, "f" * 64]
-        for digest in held:
-            with open(os.path.join(self.relay.packages.root, digest), "w") as file:
+        for digest in "01234567cef":
+            with open(os.path.join(self.relay.packages.root, digest * 64), "w") as file:
                 file.write("x" * 1000)
-        left = lambda: sorted(name for name in os.listdir(self.relay.packages.root) if name != "incoming")
+        left = lambda: "".join(sorted(name[0] for name in os.listdir(self.relay.packages.root) if name != "incoming"))
         with unittest.mock.patch("sys.stderr") as stderr:
             self.relay.rolls()
-        self.assertEqual(left(), ["1" * 64, "5" * 64, "c" * 64, "e" * 64, "f" * 64], "round 0's, but the file round 1 shares")
+        self.assertEqual(left(), "123567cef", "round 0's, but the file the rounds after share")
         self.assertIn("live: pruned 2 package file(s), 2.0 kB", "".join(call.args[0] for call in stderr.write.call_args_list))
         self.relay.finish("live")
         with self.relay.lock:
             self.relay.prune()
-        self.assertEqual(left(), ["1" * 64, "c" * 64, "e" * 64, "f" * 64], "the finished segment's final merge, its base, and the upload")
+        self.assertEqual(left(), "2367cef", "the finished segment's last two rounds, its base, and the upload")
 
     # Join reads rounds in order and stops at the first undecided one, so a merge for a later round, such as one closer
     # holding two close slots of round 13, moves nothing on.
     def test_the_relay_prunes_only_up_to_the_last_of_the_unbroken_decided_rounds(self):
         self.segment("live-1", rounds="{pretrain: 50}")
-        for round_number in (0, 1, 13):
+        for round_number in (0, 1, 2, 3, 13):
             self.merge("live-1", round_number)
-        for digest in ("0" * 64, "1" * 64):
+        for digest in ("0" * 64, "1" * 64, "2" * 64, "3" * 64):
             with open(os.path.join(self.relay.packages.root, digest), "w") as file:
                 file.write("x")
         with unittest.mock.patch("sys.stderr"):
             self.relay.rolls()
-        self.assertEqual(sorted(name for name in os.listdir(self.relay.packages.root) if name != "incoming"), ["1" * 64],
-                         "round 1's merge, the base round 2 trains on, stays")
+        self.assertEqual(sorted(name for name in os.listdir(self.relay.packages.root) if name != "incoming"), ["1" * 64, "2" * 64, "3" * 64],
+                         "round 3's merge, the base round 4 trains on, and the two before it stay")
 
     # Join gives an identity one close slot of a round (ReadState's holds), so one closer holding close-1 and close-2
     # is one vote: round 1 isn't decided, and round 0's merge, the base it trains on, stays.
@@ -167,7 +169,7 @@ class SeriesTest(World):
     # A segment pushed but not yet announced builds on a round the relay may hold the last copy of.
     def test_the_relay_keeps_the_base_of_a_segment_not_yet_announced(self):
         self.segment("live-1", rounds="{pretrain: 50}")
-        for round_number in (0, 1, 2):
+        for round_number in range(5):
             self.merge("live-1", round_number)
         self.add_run("live-2", {"alice": self.keys["alice"]}, f"  base: {{model: m1, url: 'file:///s/live-1/alice/m1', model_sha256: {'1' * 64}, "
                                                               f"files: {{model.safetensors: {'1' * 64}}}}}\n")
@@ -365,18 +367,38 @@ class SeriesTest(World):
         self.assertEqual(joiner.join_block(written).get("replicas"), "2", written)
         self.assertEqual(self.rolled(0, own=own)[1], written, "a reader's re-derivation")
 
-    def test_an_own_newcomer_or_a_plan_without_own_leaves_replicas_as_they_were(self):
-        for listed in (True, False):
-            self.setUp()
-            fields = {"own": [self.public(name) for name in ("alice", "bob", "carol")]} if listed else {}
-            self.segment("live-1")
-            self.plan(**fields)
-            self.merge("live-1", 0)
-            self.request("carol")
-            self.flush()
-            self.relay.rolls()
-            written = self.relay.clone.text("runs/live-2/run.yaml")
-            self.assertNotIn("replicas", joiner.join_block(written), (fields, written))
+    # The run file is YAML, so `replicas` spelled any way YAML reads is the one replaced, not a second one beside it.
+    def test_replicas_spelled_any_way_is_replaced(self):
+        for spelling in ("replicas : 1", '"replicas": 1', "'replicas': 1"):
+            with self.subTest(spelling):
+                self.tearDown()
+                self.setUp()
+                self.raw_segment("live-1", self.body(f"  {spelling}\n"))
+                own = [self.public("alice"), self.public("bob")]
+                self.plan(own=own)
+                self.merge("live-1", 0)
+                self.request("carol")
+                self.flush()
+                with unittest.mock.patch("builtins.print"):
+                    self.relay.rolls()
+                written = self.relay.clone.text("runs/live-2/run.yaml") or ""
+                self.assertEqual(joiner.join_block(written).get("replicas"), "2", written)
+                self.assertEqual(self.rolled(0, own=own)[1], written, "a reader's re-derivation")
+
+    def test_an_own_newcomer_leaves_replicas_as_they_were(self):
+        self.assertNotIn("replicas", self.rolled_for_carol(own=[self.public(name) for name in ("alice", "bob", "carol")]))
+
+    def test_a_plan_without_own_leaves_replicas_as_they_were(self):
+        self.assertNotIn("replicas", self.rolled_for_carol())
+
+    def rolled_for_carol(self, **fields):
+        self.segment("live-1")
+        self.plan(**fields)
+        self.merge("live-1", 0)
+        self.request("carol")
+        self.flush()
+        self.relay.rolls()
+        return joiner.join_block(self.relay.clone.text("runs/live-2/run.yaml"))
 
     def test_an_outsider_leaves_more_replicas_than_two_as_they_were(self):
         self.raw_segment("live-1", self.body("  replicas: 3\n"))
@@ -639,6 +661,16 @@ class SeriesTest(World):
         self.assertEqual(self.climbed(), ("runs/live-2", "open", ("r0", 1)))
         self.assertIn("carol", joiner.identity_keys(joiner.join_block(self.relay.clone.text("runs/live-2/run.yaml"))))
 
+    # A rung's template names no replicas; an outsider's arrival writes two into the segment rolled from it.
+    def test_an_outsider_ending_a_rungs_segment_early_rolls_it_with_two_replicas(self):
+        self.ladder([("r0", 10), ("r1", 10)], early=1, own=[self.public("alice")])
+        self.first_segment()
+        self.merge("live-1", 0)
+        self.request("carol")
+        self.flush()
+        self.assertEqual(self.climbed(), ("runs/live-2", "open", ("r0", 1)))
+        self.assertEqual(joiner.join_block(self.relay.clone.text("runs/live-2/run.yaml")).get("replicas"), "2")
+
     # Steady arrivals end every segment early, after `early` rounds; with gate_tokens, each next segment's pretrain stage is
     # what's left of the rung's 800 tokens, so the gate still comes once the rung has trained them (live-1's bootstrap round
     # counts nothing: it's outside the gated stage).
@@ -829,6 +861,22 @@ class SeriesTest(World):
         with self.assertRaisesRegex(ValueError, "round 1 isn't round 2, the last decided"):
             self.relay.following("live", "runs/live-1/rounds/round-0001/merges/alice.yaml", "a" * 40)
         self.assertEqual(self.relay.following("live", "runs/live-1/rounds/round-0002/merges/alice.yaml", "a" * 40)[0], "runs/live-2")
+
+    # --from names the merge record in any clone of the runs repo, or relative to --to: its runs/<run>/... is what's read.
+    def test_next_takes_the_merge_record_from_any_clone(self):
+        self.segment("live-1")
+        self.merge("live-1", 0)
+        record = "runs/live-1/rounds/round-0000/merges/alice.yaml"
+        self.addCleanup(os.chdir, os.getcwd())
+        for where, given in ((None, os.path.join(self.tmp, "seed", record)), (None, record),
+                             ("seed/runs", "live-1/rounds/round-0000/merges/alice.yaml"), ("seed/" + os.path.dirname(record), "alice.yaml")):
+            with self.subTest(given):
+                os.chdir(os.path.join(self.tmp, where) if where else self.tmp)
+                to = tempfile.mkdtemp(dir=self.tmp)
+                args = argparse.Namespace(command="next", series="live", merge=given, name=None, to=to, waldo_repo="unused")
+                with unittest.mock.patch.object(relay, "main_head", return_value="a" * 40), unittest.mock.patch("builtins.print"):
+                    relay.write_next(args, self.relay)
+                self.assertTrue(os.path.exists(os.path.join(to, "runs/live-2/run.yaml")))
 
     # join prunes the run a segment starts from, all of it once that run has ended: a segment finished in every series it's
     # in, by a roll or by finish, gets ended.yaml beside its run file.
