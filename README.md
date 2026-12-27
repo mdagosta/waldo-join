@@ -61,6 +61,30 @@ last segment's `mode: raw` (answer the prompts as raw continuations, not chat) a
 provider details file in the runs repo, by its path there). The organizer reviews them, adds
 newcomers' keys, commits, pushes and announces.
 
+The pinned waldo is always a commit on openwaldo/waldo main. waldo-join builds no other, so a run
+file can't point contributors at other code. Some features aren't on main yet: walk once, deadline
+rounds, carried optimizer state, a grown base and a Hugging Face store are in waldo's join-build,
+until join-etc, join-carry and model-growth merge upstream. join refuses a run file key its waldo
+doesn't know, so a segment using one can't be joined on the pinned waldo, only by machines run with
+`--waldo <a join-build waldo>`, such as the organizer's own. `next`, `branch` and `start` read the
+pinned commit's `internal/join/plan.go` and warn, naming each such key.
+
+With `store: huggingface` (join-build), each identity publishes its packages to its own Hugging Face
+account, named as `hf:` beside its key, and fetches the others' from theirs. The relay then carries
+only the signed records, none of the packages: waldo-join uploads and downloads only within a
+`file://` store. A roll keeps each identity's `hf:`. A join request doesn't carry an account yet,
+so in such a series newcomers wait, and the organizer adds them by hand. For the same reason
+`relay.py start` won't write a Hugging Face rung's first segment, a ladder won't climb into one while
+an identity has no `hf:` (the relay says who), and `branch --grown` takes only a `file://` store's
+package.
+
+A segment that walks once (`walk: once`, waldo's join-build) reads its units' data in one order by
+the corpora in its `pins:` file. The relay won't announce one without that file, which `waldo model
+join-pin <run.yaml>` writes, nor climb into a rung whose plan doesn't pin it. `next` and a roll copy
+it. They drop any segment's `seed:`, walking once or not: join's walk starts again in a new run, so
+the next segment takes its own seed, a fresh order. `relay.py branch` keeps `seed:`, which arms
+compare by.
+
 `relay.py branch` writes an experiment's arm the same way, from the last decided merge of any
 segment, a laddered series' too, into another series (not a laddered one), under the name given.
 `--merge '{method: diloco-nesterov-f32-v1, momentum: 0.9, learning_rate: 0.7}'` sets join's merge
@@ -69,9 +93,18 @@ continue a DiLoCo arm); without it the arm takes the plain mean, or keeps the st
 8, tokens_per_round: 5570560}'` sets its pretraining rounds over the segment's (here half-length rounds,
 170 steps each, twice as many). Arms branched from
 one merge start from one model and differ only in how they merge. Announce them into one series and
-they run one after another. Once a segment's rounds begin, its run file and
-the files beside it stay as they are (its `waldo-join.yaml` may change): join would take an edit as
-a new run from round 0, so the relay takes no more of its records and won't roll it, and
+they run one after another.
+
+`--grown <store>/<run>/<identity>/<model>` starts the arm from a grown model instead: a deeper copy of
+the merge, which `waldo model compose` makes with `base.grow`. Put its package in an identity's store
+for a running segment, as `<store>/<run>/<identity>/<model>/`. That identity's waldo-join uploads it,
+and branch refuses until every file is on the relay. The arm's `base:` pins every file, and join takes
+the grown model's architecture from it, so the run file's `architecture:` stays as it was. Every
+identity in the arm needs a waldo that knows growth: until growth is in waldo main, only machines run
+with `--waldo <a join-build waldo>` can join it.
+
+Once a segment's rounds begin, its run file and the files beside it stay as they are (its
+`waldo-join.yaml` may change): join would take an edit as a new run from round 0, so the relay takes no more of its records and won't roll it, and
 waldo-join won't join it; start a new segment instead. Once every series a segment is in has
 finished it, the relay writes `ended.yaml` beside its run file, and join prunes all of it but the
 merge the next one starts from. Size a segment's units so each round is real

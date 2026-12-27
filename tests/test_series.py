@@ -119,6 +119,39 @@ class SeriesTest(World):
             self.relay.prune()
         self.assertEqual(left(), "2367cef", "the finished segment's last two rounds, its base, and the upload")
 
+    # A round closed by its deadline (round_minutes, waldo's join-build): one identity publishes the membership, claim slot
+    # members-1, and the closers merge exactly those units. The relay takes the membership and a left-out unit's late
+    # record like any other, and the round is decided by its closers' votes, whatever arrives after.
+    def test_a_round_of_six_closed_by_its_deadline_with_four_is_decided(self):
+        units = [f"u{index}" for index in range(6)]
+        extra = (f"  closers: 1\n  round_minutes: 60\n  round_quorum: 4\n  rounds: {{pretrain: 2}}\n  units: {{{', '.join(f'{unit}: [repo-{unit}]' for unit in units)}}}\n"
+                 f"  base: {{model: old, url: 'file:///s/x/alice/old', model_sha256: {'e' * 64}, files: {{model.safetensors: {'e' * 64}}}}}\n")
+        self.add_run("live-1", {identity: self.keys[identity] for identity in ("alice", "bob")}, extra)
+        self.relay.announce("live", "runs/live-1")
+        rounds = "runs/live-1/rounds/round-0000"
+        record = lambda kind, identity, **fields: {"kind": f"waldo-join-{kind}", "schema": 1, "run": "live-1", "round": 0, "identity": identity,
+                                                   "created_at": "2026-12-26T10:00:00Z", **fields}
+        accepted = [{"unit": unit, "identity": "alice", "model_sha256": f"{index + 1:x}" * 64} for index, unit in enumerate(units[:4])]
+        posted = [(f"{rounds}/claims/members-1.yaml", record("claim", "alice", slot="members-1", attempt=1, stage="pre-training", units=units[:4])),
+                  (f"{rounds}/claims/close-1.yaml", record("claim", "alice", slot="close-1", attempt=1, stage="pre-training")),
+                  (f"{rounds}/merges/alice.yaml", record("merge", "alice", model="m0", model_sha256="0" * 64, base_sha256="e" * 64,
+                                                         files={"model.safetensors": "0" * 64}, accepted=accepted,
+                                                         dropped=[{"unit": unit} for unit in units[4:]])),
+                  (f"{rounds}/submissions/u4-bob.yaml", record("submission", "bob", unit="u4", model="late", model_sha256="9" * 64,
+                                                               files={"model.safetensors": "9" * 64}))]
+        for path, fields in posted:
+            text = json.dumps(fields, indent=2) + "\n"
+            identity = fields["identity"]
+            status, body = self.relay.submit(path, text, sign(text, self.keys[identity]), [f"{identity} <{identity}@waldo.invalid>"])
+            self.assertEqual(status, 201, (path, body))
+        self.flush()
+        with self.relay.lock:
+            self.relay.clone.fetch()
+            records = self.relay.records("runs/live-1")
+        block = joiner.join_block(self.relay.clone.text("runs/live-1/run.yaml"))
+        self.assertEqual(joiner.decided(records, block, 0)["model_sha256"], "0" * 64, "the four the membership named, merged")
+        self.assertEqual(joiner.last_decided(records, block), 0)
+
     # Join reads rounds in order and stops at the first undecided one, so a merge for a later round, such as one closer
     # holding two close slots of round 13, moves nothing on.
     def test_the_relay_prunes_only_up_to_the_last_of_the_unbroken_decided_rounds(self):
@@ -321,7 +354,107 @@ class SeriesTest(World):
             self.relay.clone.fetch()
         plan = json.loads(signed_plan(self.keys["organizer"], "live", **fields)["series/live.yaml"])
         return joiner.rolled("runs/live-1", self.relay.clone.text("runs/live-1/run.yaml"), None, self.relay.records("runs/live-1"), plan,
-                             self.relay.requests("live"), round_number, "a" * 40)
+                             self.relay.requests("live"), round_number, "a" * 40, read=self.relay.clone.text)
+
+    # Walk once (waldo's join-build): each pretraining unit walks its data once, in one order, by its pins.yaml. A new segment
+    # is a new run, whose walk starts again, so the segment after takes its own seed, a fresh order (the user, 2026-12-26):
+    # `walk` and its pins go on, and `seed:` naming another run, which suits an experiment arm, doesn't. A reader derives the same.
+    def test_a_walk_once_segment_rolls_with_its_pins_and_its_own_seed(self):
+        pins = "pretrain: {u0: " + "b" * 64 + "}\n"
+        self.push({"runs/live-1/pins.yaml": pins})
+        self.raw_segment("live-1", self.body("  walk: once\n  pins: pins.yaml\n  seed: arm-0\n"))
+        self.plan()
+        self.merge("live-1", 0)
+        self.relay.rolls()
+        written = self.relay.clone.text("runs/live-2/run.yaml") or ""
+        block = joiner.join_block(written)
+        self.assertEqual((block.get("walk"), block.get("pins"), block.get("seed")), ("once", "pins.yaml", None), written)
+        self.assertEqual(self.relay.clone.text("runs/live-2/pins.yaml"), pins, "the same units, so the same pins")
+        derived = self.rolled(0)
+        self.assertEqual((derived[1], derived[6]), (written, {"runs/live-2/pins.yaml": pins}), "a reader's re-derivation")
+
+    def test_next_and_branch_carry_a_walk_once_segments_pins_and_only_branch_its_seed(self):
+        pins = "pretrain: {u0: " + "b" * 64 + "}\n"
+        self.push({"runs/live-1/pins.yaml": pins})
+        self.raw_segment("live-1", self.body("  walk: once\n  pins: pins.yaml\n  seed: arm-0\n"))
+        self.merge("live-1", 0)
+        path = "runs/live-1/rounds/round-0000/merges/alice.yaml"
+        _, text, _, _, files = self.relay.following("live", path, "a" * 40)
+        self.assertEqual((joiner.join_block(text).get("seed"), files), (None, {"pins.yaml": pins}), "the series going on")
+        _, text, _, _, files = self.relay.branch("arms", path, "a" * 40, "arm-b1")
+        self.assertEqual((joiner.join_block(text).get("seed"), files), ("arm-0", {"pins.yaml": pins}), "an arm keeps what it compares by")
+
+    # Join needs pins to walk once, so every identity walks the same corpus: a segment without them can't start.
+    def test_a_walk_once_segment_without_its_pins_isnt_announced(self):
+        self.push({"runs/live-1/run.yaml": self.body("  walk: once\n  pins: pins.yaml\n")})
+        with self.assertRaisesRegex(ValueError, "walks once without pins.yaml beside it"):
+            self.relay.announce("live", "runs/live-1")
+        self.push({"runs/live-2/run.yaml": self.body("  walk: once\n").replace("live-1", "live-2")})
+        with self.assertRaisesRegex(ValueError, "walks once without pins"):
+            self.relay.announce("live", "runs/live-2")
+
+    # With `store: huggingface` (waldo's join-build), every identity names its Hugging Face account, `hf:`, which join
+    # requires; a roll keeps each. A join request carries no account yet, so a newcomer waits rather than end a segment
+    # into one join refuses.
+    def test_a_hugging_face_segment_rolls_with_its_identities_accounts_and_leaves_newcomers_waiting(self):
+        body = self.body("  store: huggingface\n").replace(f"key: {self.public('alice')}\n", f"key: {self.public('alice')}\n      hf: alice-hf\n")
+        body = body.replace(f"key: {self.public('bob')}\n", f"key: {self.public('bob')}\n      hf: bob-hf\n")
+        self.raw_segment("live-1", body)
+        self.plan()
+        self.request("carol")
+        self.flush()
+        self.merge("live-1", 0)
+        self.relay.rolls()
+        written = self.relay.clone.text("runs/live-2/run.yaml") or ""
+        identities = relay.yaml.load(written, Loader=relay.Unique)["join"]["identities"]
+        self.assertEqual(identities, {"alice": {"key": self.public("alice"), "hf": "alice-hf"}, "bob": {"key": self.public("bob"), "hf": "bob-hf"}},
+                         written)
+        derived = self.rolled(0)
+        self.assertEqual(derived[1], written, "a reader's re-derivation")
+
+    # The newcomer who waits doesn't mark the segment to end early either, or every round would stop for it.
+    def test_a_newcomer_waiting_on_a_hugging_face_segment_doesnt_mark_it_to_end_early(self):
+        self.raw_segment("live-1", self.body("  store: huggingface\n").replace("{pretrain: 1}", "{pretrain: 3}"))
+        self.plan()
+        self.request("carol")
+        self.flush()
+        self.relay.rolls()
+        self.assertIsNone(self.relay.page("live")["ends_after"])
+
+    # A ladder climbing into a rung whose template uses a huggingface store: its newcomers wait, and an identity without
+    # an account can't be listed, so the relay says why and the organizer writes that segment.
+    def test_a_ladder_climbing_into_a_hugging_face_rung_without_accounts_doesnt_roll(self):
+        self.TEMPLATE = self.TEMPLATE.replace("  closers: 1\n", "  closers: 1\n  store: {rung}\n")  # rungs named for their stores
+        self.ladder([("file", 10), ("huggingface", 10)])
+        self.first_segment()
+        self.merge("live-1", 0)
+        self.merge("live-1", 1, gate={"after": "pretrain", "passed": True})
+        self.relay.rolls()
+        self.assertEqual(self.relay.page("live")["run"], "runs/live-1")
+        self.assertEqual(self.relay.said["live"], "not rolling runs/live-1: rung huggingface's template uses a huggingface store, "
+                                                  "and alice has no hf:; write its segment by hand")
+        clone = self.relay.clone
+        self.assertIsNone(joiner.rolled("runs/live-1", clone.text("runs/live-1/run.yaml"), clone.text("runs/live-1/waldo-join.yaml"),
+                                        self.relay.records("runs/live-1"), json.loads(clone.text("series/live.yaml")), self.relay.requests("live"),
+                                        1, "a" * 40, read=clone.text), "a reader doesn't roll it either")
+
+    # A rung's template names the files beside it that join reads, and the plan pins each: a walk-once rung without its
+    # pins would roll into a segment join refuses.
+    def test_a_rung_naming_a_file_its_plan_doesnt_pin_is_refused(self):
+        template = self.TEMPLATE.format(rung="r1").replace("  closers: 1\n", "  closers: 1\n  walk: once\n  pins: pins.yaml\n")
+        read = {"series/live/r1/run.yaml": template, "series/live/r1/pins.yaml": "pins\n"}.get
+        step = {"rung": "r1", "template": {"path": "series/live/r1/run.yaml", "sha256": sha(template)}, "files": {}}
+        with self.assertRaisesRegex(ValueError, "series/live/r1/run.yaml names a file beside it that the plan doesn't pin with it"):
+            joiner.rung_files(step, read)
+        step["files"] = {"pins.yaml": sha("pins\n")}
+        self.assertEqual(joiner.rung_files(step, read), (template, {"pins.yaml": "pins\n"}))
+
+    # A rung whose template uses a huggingface store can't get its identities' accounts from join requests: start refuses it.
+    def test_a_hugging_face_rungs_first_segment_is_written_by_hand(self):
+        self.TEMPLATE = self.TEMPLATE.replace("  closers: 1\n", "  closers: 1\n  store: huggingface\n")
+        self.ladder([("r0", 10)])
+        with self.assertRaisesRegex(ValueError, "rung r0's template uses a huggingface store, whose identities need hf:"):
+            self.first_segment()
 
     def test_a_request_names_one_new_identity_with_an_email_fit_for_a_sign_off(self):
         self.segment("live-1")
@@ -819,6 +952,78 @@ class SeriesTest(World):
 
     # An experiment's arm: another series' segment from a decided merge of any series, laddered too, with the plan's merge
     # set, so arms that differ only in how they merge start from one model.
+    # A grown model (waldo's `base.grow`, model-growth) starts an arm: the organizer puts it in an identity's store, whose
+    # waldo-join uploads it, and branch pins its every file as the arm's base, at the store's URL joiners fetch it by. join
+    # takes a base's architecture from its package, so the run file's architecture block stays as it was.
+    def test_branch_starts_an_arm_from_a_grown_package_on_the_relay(self):
+        self.ladder([("r0", 10)])
+        self.first_segment()
+        self.merge("live-1", 0)
+        path = "runs/live-1/rounds/round-0000/merges/alice.yaml"
+        grown = os.path.join(self.tmp, "store", "live-1", "alice", "m0-grown")
+        os.makedirs(grown)
+        files = {}
+        for name, content in (("model.safetensors", "weights"), ("config.json", "{}"), ("LINEAGE.json", "growth")):
+            with open(os.path.join(grown, name), "w") as file:
+                file.write(content)
+            files[name] = hashlib.sha256(content.encode()).hexdigest()
+        with self.assertRaisesRegex(ValueError, "isn't on the relay yet: alice's waldo-join uploads it while live-1 runs"):
+            self.relay.branch("arms", path, "a" * 40, "arm-g1", grown=grown)
+        for digest in files.values():
+            with open(os.path.join(self.relay.packages.root, digest), "w") as file:
+                file.write("uploaded")
+        _, text, _, _, _ = self.relay.branch("arms", path, "a" * 40, "arm-g1", grown=grown)
+        written, before = (relay.yaml.load(document, Loader=relay.Unique) for document in (text, self.relay.clone.text("runs/live-1/run.yaml")))
+        self.assertEqual(written["join"]["base"], {"model": "m0-grown", "url": "file:///s/live-1/alice/m0-grown",
+                                                   "model_sha256": files["model.safetensors"], "files": files})
+        self.assertEqual(written.get("architecture"), before.get("architecture"))
+        os.remove(os.path.join(grown, "model.safetensors"))
+        with self.assertRaisesRegex(ValueError, "--grown names a package directory with model.safetensors"):
+            self.relay.branch("arms", path, "a" * 40, "arm-g1", grown=grown)
+        with self.assertRaisesRegex(ValueError, "--grown takes a package in a file:// store"):
+            self.relay.grown_base(grown, "huggingface://alice-hf/m0@" + "a" * 40)
+        # `relay.py branch` reads the package directory beside the running relay, whose uploads in progress stay.
+        upload = os.path.join(self.relay.packages.root, "incoming", "upload")
+        open(upload, "w").close()
+        relay.Directory(self.relay.packages.root, serving=False)
+        self.assertTrue(os.path.exists(upload))
+
+    # A segment runs the waldo its waldo-join.yaml pins, a commit on openwaldo/waldo main, and join refuses a run file
+    # key that waldo doesn't know. So the organizer hears, when next, branch or start writes a segment, which keys the
+    # pinned waldo lacks: join-build's, until they merge upstream. The keys are join's Plan struct's, nested ones too.
+    def test_the_keys_a_pinned_waldo_doesnt_know_are_named(self):
+        plan_go = ("package join\n\ntype Plan struct {\n\tName string `yaml:\"name\"`\n\tIdentities map[string]Identity `yaml:\"identities\"`\n"
+                   "\tRounds RoundsPlan `yaml:\"rounds\"`\n\tGates []Gate `yaml:\"gates\"`\n\tUnits []string `yaml:\"-\"`\n}\n\n"
+                   "type Identity struct {\n\tKey string `yaml:\"key\"`\n}\n\n"
+                   "type RoundsPlan struct {\n\tPretrain int `yaml:\"pretrain\"` // rounds\n}\n\n"
+                   "type Gate struct {\n\tAfter string `yaml:\"after\"`\n\tHeldoutLossAtMost *LossLimit `yaml:\"heldout_loss_at_most\"`\n}\n\n"
+                   "// custom YAML, so no keys to check\ntype LossLimit struct {\n\tMean *float64\n}\n")
+        waldo = os.path.join(self.tmp, "waldo")
+        os.makedirs(os.path.join(waldo, "internal", "join"))
+        with open(os.path.join(waldo, "internal", "join", "plan.go"), "w") as file:
+            file.write(plan_go)
+        git(waldo, "init", "-q", "-b", "main")
+        git(waldo, "add", ".")
+        git(waldo, "commit", "-q", "-m", "older waldo")
+        commit = git(waldo, "rev-parse", "HEAD").stdout.strip()
+        text = ("join:\n  name: arm-1\n  walk: once\n  pins: pins.yaml\n  rounds: {pretrain: 2, tokens_per_round: 5}\n"
+                "  identities:\n    alice: {key: k, hf: alice-hf}\n    bob: k\n  gates:\n    - {after: pretrain, heldout_loss_at_most: {u0: 1.5}}\n")
+        cache = os.path.join(self.tmp, "waldo-cache")
+        self.assertEqual(relay.unknown_keys(text, waldo, commit, cache),
+                         ["join.walk", "join.pins", "join.rounds.tokens_per_round", "join.identities.alice.hf"])
+        self.assertEqual(relay.unknown_keys(text.replace("  walk: once\n  pins: pins.yaml\n", ""), waldo, commit, cache),
+                         ["join.rounds.tokens_per_round", "join.identities.alice.hf"], "fetched once, read again")
+        self.assertIsNone(relay.unknown_keys(text, waldo, "f" * 40, cache), "a commit it can't fetch: not checked")
+        with open(os.path.join(waldo, "internal", "join", "plan.go"), "w") as file:
+            file.write(plan_go.replace("type Plan struct {\n", "type Plan struct {\n\tExtra string\n"))
+        git(waldo, "commit", "-q", "-am", "a Plan read its own way")
+        self.assertIsNone(relay.unknown_keys(text, waldo, git(waldo, "rev-parse", "HEAD").stdout.strip(), cache), "a Plan it can't read: not checked")
+        args = unittest.mock.Mock(waldo_repo=waldo, state=self.tmp)
+        self.assertIn("warning: runs/arm-1/run.yaml uses join.walk, join.pins, join.rounds.tokens_per_round, join.identities.alice.hf, "
+                      f"which waldo {commit[:7]} (main's head, its waldo:) doesn't know", relay.pinned_warning(args, "runs/arm-1", text, commit))
+        self.assertEqual(relay.pinned_warning(args, "runs/arm-1", "join:\n  name: arm-1\n", commit), "")
+        self.assertIn("weren't checked", relay.pinned_warning(args, "runs/arm-1", text, "f" * 40))
+
     def test_branch_writes_an_arm_from_a_decided_merge(self):
         self.ladder([("r0", 10)])
         self.first_segment()
@@ -873,7 +1078,7 @@ class SeriesTest(World):
             with self.subTest(given):
                 os.chdir(os.path.join(self.tmp, where) if where else self.tmp)
                 to = tempfile.mkdtemp(dir=self.tmp)
-                args = argparse.Namespace(command="next", series="live", merge=given, name=None, to=to, waldo_repo="unused")
+                args = argparse.Namespace(command="next", series="live", merge=given, name=None, to=to, waldo_repo="unused", state=to)
                 with unittest.mock.patch.object(relay, "main_head", return_value="a" * 40), unittest.mock.patch("builtins.print"):
                     relay.write_next(args, self.relay)
                 self.assertTrue(os.path.exists(os.path.join(to, "runs/live-2/run.yaml")))

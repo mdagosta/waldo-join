@@ -25,7 +25,7 @@ from pathlib import Path
 NAMESPACE = "waldo-join"
 PACKAGE_NAMESPACE = "waldo-join-package"
 SERIES_NAMESPACE, REQUEST_NAMESPACE = "waldo-join-series", "waldo-join-request"
-PROTOCOL = 5  # the rules this waldo-join follows; a relay's page asking for more means update before the next step (ADR 0004)
+PROTOCOL = 6  # the rules this waldo-join follows; a relay's page asking for more means update before the next step (ADR 0004)
 KEY = re.compile(r"ssh-[a-z0-9-]+ [A-Za-z0-9+/]+=*")
 EMAIL = re.compile(r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~.-]+@[A-Za-z0-9.-]+")
 RECORD = re.compile(r"runs/([a-z0-9][a-z0-9._-]{0,63})/rounds/round-([0-9]{4})/(claims|submissions|merges)/([A-Za-z0-9._-]+)\.yaml")
@@ -226,16 +226,21 @@ def join_block(text):
     return block if isinstance(block, dict) else {}
 
 
-# The files a run file names beside it, which join reads and pins: its tokenizer's artifact_path. read gives a
-# file's text by its path in the runs repo; None if one isn't there.
+# The files a run file names beside it, which join reads and pins: its tokenizer's artifact_path, and with walk once,
+# join.pins (the units' corpora, from `waldo model join-pin`). read gives a file's text by its path in the runs repo; None
+# if one isn't there.
 def beside(run, text, read):
-    architecture = document(text).get("architecture")
+    found = document(text)
+    architecture, block = found.get("architecture"), found.get("join")
     tokenizer = architecture.get("tokenizer") if isinstance(architecture, dict) else None
-    path = tokenizer.get("artifact_path") if isinstance(tokenizer, dict) else None
-    if not isinstance(path, str):
-        return {}
-    content = read(f"{run}/{path}") if FILE.fullmatch(path) else None
-    return {path: content} if content is not None else None
+    paths = [tokenizer.get("artifact_path") if isinstance(tokenizer, dict) else None, block.get("pins") if isinstance(block, dict) else None]
+    files = {}
+    for path in (path for path in paths if path is not None):
+        content = read(f"{run}/{path}") if isinstance(path, str) and FILE.fullmatch(path) else None
+        if content is None:
+            return None
+        files[path] = content
+    return files
 
 
 # Whether a segment's run file, or a file beside it, changed once its rounds began, which join would take as a new run
@@ -298,6 +303,13 @@ def identity_keys(block):
         key = value if isinstance(value, str) else value.get("key", "") if isinstance(value, dict) else ""
         keys[name] = key  # as waldo compares it: a key pasted with its .pub comment isn't this machine's
     return keys
+
+
+# Each identity's Hugging Face account, `hf:`, which a huggingface store needs (waldo's join-build).
+def identity_accounts(block):
+    identities = block.get("identities")
+    return {name: value["hf"] for name, value in (identities if isinstance(identities, dict) else {}).items()
+            if isinstance(value, dict) and isinstance(value.get("hf"), str)}
 
 
 def scalar(text):
@@ -402,8 +414,9 @@ def number(value):
 
 
 def decision(record):
-    accepted = [[unit.get("unit"), unit.get("identity"), unit.get("model_sha256")] for unit in record.get("accepted") or [] if isinstance(unit, dict)] \
-        if isinstance(record.get("accepted"), list) else []
+    # With carry_optimizer: unit, each unit's kept AdamW state too, as join's decision has it when there is one.
+    accepted = [[unit.get("unit"), unit.get("identity"), unit.get("model_sha256")] + ([unit["optimizer_sha256"]] if "optimizer_sha256" in unit else [])
+                for unit in record.get("accepted") or [] if isinstance(unit, dict)] if isinstance(record.get("accepted"), list) else []
     files = record.get("files") if isinstance(record.get("files"), dict) else {}
     pinned = sorted([str(name), digest] for name, digest in files.items() if name in DECIDED_FILES or str(name).startswith("provenance-"))
     gate = record.get("gate") if isinstance(record.get("gate"), dict) else {}
@@ -413,7 +426,7 @@ def decision(record):
 
 # The files closers pin in a merge's decision, beside provenance-*: join's decidedFiles.
 DECIDED_FILES = {"config.json", "tokenizer_config.json", "special_tokens_map.json", "tokenization_openwaldo.py", "openwaldo_tokenizer.json",
-                 "TRAINING-CLOSURE.json", "JOIN-ROUND.json", "momentum.safetensors"}
+                 "TRAINING-CLOSURE.json", "JOIN-ROUND.json", "momentum.safetensors", "optimizer-state.safetensors"}
 
 
 # A round's votes as join counts them, one merge per close slot from its holder, and the quorum to decide. As join
@@ -467,6 +480,16 @@ def last_decided(records, plan):
     return round_number - 1 if round_number else None
 
 
+# The units a round closed by its deadline (round_minutes) merges, from its published membership, claim slot members-1,
+# its first attempt as join reads it; None for a round without one. Join also checks its date and quorum; this only
+# shows it.
+def membership(records, round_number):
+    claims = [record for record in records if record.get("round") == round_number and record.get("kind") == "waldo-join-claim"
+              and record.get("slot") == "members-1" and isinstance(record.get("units"), list) and all(isinstance(unit, str) for unit in record["units"])
+              and isinstance(record.get("attempt"), int)]
+    return min(claims, key=lambda record: record["attempt"])["units"] if claims else None
+
+
 def waiting_on(records, round_number, me, now):
     latest, done = {}, set()
     for record in (record for record in records if record.get("round") == round_number):
@@ -477,9 +500,12 @@ def waiting_on(records, round_number, me, now):
             done.add((record.get("unit"), record.get("identity")))
         elif record.get("kind") == "waldo-join-merge":
             done.add(("merge", record.get("identity")))
+    members = membership(records, round_number)
     out = []
     for slot, claim in latest.items():
         unit = "merge" if slot.startswith("close-") else slot.rsplit("-", 1)[0]
+        if unit == "members" or isinstance(members, list) and unit != "merge" and unit not in members:
+            continue
         try:
             at = datetime.datetime.fromisoformat(str(claim.get("created_at"))).timestamp()
         except ValueError:
@@ -588,13 +614,14 @@ def plain(value):
     return quoted(value)
 
 
-# The run file's text with the join block's name, base and (given) identities, merge and rounds replaced; the rest, comments included, as it was.
+# The run file's text with the join block's name, base and (given) identities, merge, rounds and replicas replaced, and seed
+# dropped unless kept; the rest, comments included, as it was.
 def flow_mapping(mapping):
     written = lambda value: plain(value) if isinstance(value, str) else str(value).lower() if isinstance(value, bool) else repr(value)
     return "{" + ", ".join(f"{key}: {written(value)}" for key, value in mapping.items()) + "}"
 
 
-def rebased(text, name, base, identities=None, merge=None, rounds=None, replicas=None):
+def rebased(text, name, base, identities=None, merge=None, rounds=None, replicas=None, seed=True, accounts=None):
     lines = text.splitlines()
     start = next((index for index, line in enumerate(lines) if re.match(r"join:\s*(#.*)?$", line)), None)
     if start is None:
@@ -619,6 +646,11 @@ def rebased(text, name, base, identities=None, merge=None, rounds=None, replicas
         lines[first if first is not None else after:past if first is not None else after] = block
         end += len(block) - (past - first if first is not None else 0)
 
+    if not seed:  # a new segment's own seed, a fresh order: `seed:` naming another run is an experiment arm's
+        first, past = field("seed")
+        if first is not None:
+            del lines[first:past]
+            end -= past - first
     named, after = field("name")
     if named is None:  # a rung's template names no segment
         named, after = start + 1, start + 1
@@ -637,17 +669,19 @@ def rebased(text, name, base, identities=None, merge=None, rounds=None, replicas
     if replicas is not None:
         put("replicas", [f"{pad}replicas: {replicas}"], named + 1)
     if identities is not None:
+        accounts = accounts or {}
         put("identities", [f"{pad}identities:"] + [line for identity, key in identities.items()
-                                                    for line in (f"{pad}  {plain(identity)}:", f"{pad}    key: {plain(key)}")], end)
+                                                    for line in [f"{pad}  {plain(identity)}:", f"{pad}    key: {plain(key)}"]
+                                                    + ([f"{pad}    hf: {plain(accounts[identity])}"] if identity in accounts else [])], end)
     return "\n".join(lines) + "\n"
 
 
 # The next segment's run file, headed by where it came from; full-line comments naming the series' segments described the old one.
-def roll(text, name, base, identities, header, merge=None, rounds=None, replicas=None):
+def roll(text, name, base, identities, header, merge=None, rounds=None, replicas=None, seed=True, accounts=None):
     old = str(join_block(text).get("name") or "")
     stem = re.sub(r"[0-9]+$", "", old)
     named = re.compile(r"(?<![A-Za-z0-9._-])" + re.escape(stem) + (r"[0-9]+" if stem != old else "") + r"(?![A-Za-z0-9_-])")
-    written = rebased(text, name, base, identities, merge, rounds, replicas)
+    written = rebased(text, name, base, identities, merge, rounds, replicas, seed, accounts)
     return f"# {header}\n" + "".join(line for line in written.splitlines(keepends=True)
                                      if not (line.lstrip().startswith("#") and old and named.search(line)))
 
@@ -658,6 +692,8 @@ def next_name(last):
 
 
 def newcomers(plan, requests, block):
+    if block.get("store") == "huggingface":
+        return {}  # a newcomer needs hf:, which a join request doesn't carry yet, so it waits
     listed, drop = identity_keys(block), set(plan.get("drop") or [])
     return {identity: record for identity, record in sorted(requests.items())
             if identity not in listed and identity not in drop and admitted(plan, record["key"])}
@@ -673,7 +709,9 @@ def rung_files(step, read):
             raise ValueError(f"{where} isn't the file the plan pins" if text is not None else f"{where} isn't in the runs repo")
         files[name] = text
     template = files.pop("run.yaml")
-    block = join_block(template)
+    block, folder = join_block(template), path.rsplit("/", 1)[0]
+    if beside(folder, template, lambda where: files.get(where.removeprefix(f"{folder}/"))) is None:
+        raise ValueError(f"{path} names a file beside it that the plan doesn't pin with it")
     if not any(stage_rounds(block)[stage] for stage in gate_rounds(template)):
         raise ValueError(f"{path} gates no stage it has rounds for, so its rung could never pass")
     if "base" in block or "identities" in block:
@@ -765,7 +803,6 @@ def rolled(last, text, old_sidecar, records, plan, requests, round_number, waldo
         return None
     name, path = next_name(Path(last).name), f"{last}/rounds/round-{round_number:04d}/merges/{merge.get('identity')}.yaml"
     identities = {identity: key for identity, key in identity_keys(block).items() if identity not in (plan.get("drop") or [])}
-    identities.update((identity, record["key"]) for identity, record in coming.items())
     old = sidecar(old_sidecar)
     kept = {"mode": plan.get("mode") or old["mode"], "provider": plan.get("provider") or old["provider"]}
     kept = {key: value for key, value in kept.items() if value and value != "chat"}
@@ -783,16 +820,33 @@ def rolled(last, text, old_sidecar, records, plan, requests, round_number, waldo
             return None
         where = (step["rung"], counts)
         rounds = scheduled(source, counts["trained"], step["gate_tokens"]) if "gate_tokens" in step else None
+    if join_block(source).get("store") == "huggingface":
+        if unaccounted(source, block, plan):
+            return None  # the organizer writes it
+        coming = {}  # climbing into a huggingface rung: a newcomer waits, as in one
+    identities.update((identity, record["key"]) for identity, record in coming.items())
     replicas = outsider_replicas(plan, identities, source)
-    written = roll(source, name, base, identities, f"{name}: rolled by the relay from {path}", rounds=rounds, replicas=replicas)
+    accounts = {identity: account for identity, account in identity_accounts(block).items() if identity in identities}
+    written = roll(source, name, base, identities, f"{name}: rolled by the relay from {path}", rounds=rounds, replicas=replicas, seed=False,
+                   accounts=accounts)
     found = join_block(written)
     if (found.get("name"), found.get("base"), identity_keys(found)) != (name, base, identities) or replicas and found.get("replicas") != str(replicas) \
             or rounds and stage_rounds(found) != stage_rounds({"rounds": rounds}):
         return None  # the run file's layout defeats the rewrite; the organizer writes this segment
     return (f"runs/{name}", written, sidecar_text(name, waldo, plan["prompts"] if plan.get("prompts") is not None else old["prompts"], kept, where),
-            path, coming, {"name": name, "base": base, "identities": identities, "replicas": replicas, "rounds": rounds},
+            path, coming, {"name": name, "base": base, "identities": identities, "replicas": replicas, "rounds": rounds, "seed": False,
+                           "accounts": accounts},
             {f"runs/{name}/{file}": content for file, content in files.items()},
             source)
+
+
+# The identities a segment rolled from block into a rung's template would list without the hf: account join needs
+# in a huggingface store.
+def unaccounted(template, block, plan):
+    if join_block(template).get("store") != "huggingface":
+        return []
+    accounts, drop = identity_accounts(block), plan.get("drop") or []
+    return [identity for identity in identity_keys(block) if identity not in drop and identity not in accounts]
 
 
 # Anyone not the organizer's own (the plan's `own`) gets a replica to agree with: 2 a unit, unless the source runs more.
@@ -1777,10 +1831,14 @@ class Joiner:
 
     def progress(self, run, plan, records):
         number = max([record["round"] for record in records if isinstance(record.get("round"), int)], default=0)
-        trained = sum(record.get("kind") == "waldo-join-submission" and record.get("round") == number for record in records)
         units, replicas = plan.get("units"), str(plan.get("replicas") or 1)
         if number == 0 and not plan.get("base"):
             units = {"all": []}  # the bootstrap, as join's Schedule has it: one unit over every unit's data
+        members = membership(records, number)
+        if members is not None:  # closed by its deadline (round_minutes): the units its membership names
+            units = {unit: [] for unit in members}
+        trained = sum(record.get("kind") == "waldo-join-submission" and record.get("round") == number
+                      and (members is None or record.get("unit") in members) for record in records)
         total = len(units) * int(replicas) if isinstance(units, dict) and replicas.isdigit() else "?"
         self.run_name, self.round, self.tally = Path(run).name, number, f"{trained}/{total} trained"
         self.named_by(run, records)

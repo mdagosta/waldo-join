@@ -720,6 +720,18 @@ class WaldoJoinTest(World):
         self.assertEqual(waldo_join.waiting_on(records, 1, "erin", now), "waiting for alice's py-b, claimed 3h41m ago")
         self.assertIsNone(waldo_join.waiting_on(records[:2], 1, "erin", now))
 
+    # A round closed by its deadline (round_minutes): the published membership, claim slot members-1, is no work owed, and
+    # a unit it leaves out trains afresh next round, so neither is waited for.
+    def test_waiting_for_others_leaves_out_the_membership_and_the_units_it_drops(self):
+        claim = lambda slot, identity, at, **fields: {"kind": "waldo-join-claim", "round": 1, "slot": slot, "attempt": 1,
+                                                      "identity": identity, "created_at": f"2026-12-06T{at}:00+00:00", **fields}
+        now = time.mktime(time.strptime("2026-12-06T12:53", "%Y-%m-%dT%H:%M")) - time.timezone
+        records = [claim("py-c-1", "dave", "08:00"), claim("members-1", "alice", "09:00", units=["py-a", "py-b"]),
+                   claim("py-b-1", "bob", "09:05"), claim("py-a-1", "carol", "09:10"),
+                   {"kind": "waldo-join-submission", "round": 1, "unit": "py-a", "identity": "carol"}]
+        self.assertEqual(waldo_join.waiting_on(records, 1, "erin", now), "waiting for bob's py-b, claimed 3h48m ago")
+        self.assertEqual(waldo_join.waiting_on(records[:2], 1, "erin", now), None, "dave's py-c is out of the round")
+
     def test_a_line_colors_its_action_and_grays_the_rest_but_a_warning_or_error_is_colored_whole(self):
         screen, printed = waldo_join.Screen(), []
         screen.tty = screen.color = True
@@ -989,6 +1001,13 @@ class WaldoJoinTest(World):
         alice.schedules["code-2"] = (plan, {"pretrain": 2}, [])
         self.assertEqual(alice.progress("runs/code-2", plan, [{"kind": "waldo-join-claim", "round": 3}]),
                          "code-2 round 4/4 (+2 if the gate fails): 0/4 trained", "with a base, round 0 trains every unit")
+        closed = [{"kind": "waldo-join-claim", "round": 3, "slot": "members-1", "attempt": 1, "units": ["go"]},
+                  {"kind": "waldo-join-submission", "round": 3, "unit": "go"}, {"kind": "waldo-join-submission", "round": 3, "unit": "python"}]
+        self.assertEqual(alice.progress("runs/code-2", plan, closed), "code-2 round 4/4 (+2 if the gate fails): 1/2 trained",
+                         "closed by its deadline: the membership's units, a late one's record not counted")
+        malformed = [{**closed[0], "units": [{"go": 1}]}] + closed[1:]
+        self.assertEqual(alice.progress("runs/code-2", plan, malformed), "code-2 round 4/4 (+2 if the gate fails): 2/4 trained",
+                         "a membership that isn't unit names is no membership")
 
     # The heat in the thermostat's own band's color, so it says what the thermostat does next; "---" plain.
     def test_the_heat_is_colored_by_the_thermostats_band(self):
@@ -1388,6 +1407,28 @@ class WaldoJoinTest(World):
         based = {**plan, "base": {"model": "m", "model_sha256": "8" * 64}}
         self.assertIsNone(waldo_join.decided(round_of(0, None), based, 0))
         self.assertEqual(waldo_join.decided(round_of(0, "8" * 64), based, 0)["model_sha256"], "0" * 64)
+
+    # With carry_optimizer (waldo's join-build), closers agree on the AdamW state as on the weights: join's decision pins the
+    # merged state's file (`merged`) and each accepted unit's optimizer_sha256 (`unit`). Two closers apart on either haven't
+    # agreed.
+    def test_closers_apart_on_the_carried_optimizer_state_havent_agreed(self):
+        plan = {"name": "seg", "closers": 2, "identities": {"alice": {"key": "k"}, "bob": {"key": "k"}}}
+
+        def round_of(alice, bob):
+            claims = [{"kind": "waldo-join-claim", "slot": f"close-{slot}", "attempt": 1, "round": 0, "identity": identity}
+                      for slot, identity in ((1, "alice"), (2, "bob"))]
+            merge = {"kind": "waldo-join-merge", "round": 0, "run": "seg", "base_sha256": None, "model_sha256": "0" * 64,
+                     "files": {"model.safetensors": "0" * 64}, "accepted": [{"unit": "u0", "identity": "carol", "model_sha256": "1" * 64}]}
+            return claims + [{**merge, "identity": "alice", **alice}, {**merge, "identity": "bob", **bob}]
+        self.assertIsNotNone(waldo_join.decided(round_of({}, {}), plan, 0), "agreeing")
+        state = lambda digest: {"files": {"model.safetensors": "0" * 64, "optimizer-state.safetensors": digest * 64}}
+        self.assertIsNone(waldo_join.decided(round_of(state("a"), state("b")), plan, 0), "merged: the state merged two ways")
+        unit = lambda digest: {"accepted": [{"unit": "u0", "identity": "carol", "model_sha256": "1" * 64, "optimizer_sha256": digest * 64}]}
+        self.assertIsNone(waldo_join.decided(round_of(unit("a"), unit("b")), plan, 0), "unit: the unit's state pinned two ways")
+        self.assertIsNotNone(waldo_join.decided(round_of(unit("a"), unit("a")), plan, 0))
+        for malformed in (0, False, [], {}, ""):
+            unit = {"accepted": [{"unit": "u0", "identity": "carol", "model_sha256": "1" * 64, "optimizer_sha256": malformed}]}
+            self.assertIsNone(waldo_join.decided(round_of({}, unit), plan, 0), f"a unit's state pinned as {malformed!r}")
 
     def test_only_the_decided_merge_is_shown_and_a_malformed_one_is_survived(self):
         alice = self.joiner("alice", None)

@@ -77,6 +77,22 @@ come evenly:
   it is 20 GB at 530 Mbit/s.
 - The closers' 60 GB comes as the round ends.
 
+**With carried optimizer state** (`carry_optimizer`, waldo's join-build; join-stack, 2026-12-26), a
+unit's package keeps its AdamW m and v as well: two float32 copies of the weights, about 160 MB at
+20M, so about 200 MB a package in either arm. `make load` posts no packages, so this is arithmetic
+too, with closers fetching whole packages as they do today:
+- **In:** 500 × 200 MB = **100 GB**.
+- **Out to closers:** 500 × 200 MB × 3 = **300 GB**.
+- **Out to joiners:** about **100 GB**. With `merged`, each of 500 fetches the merge with its
+  merged state (200 MB). With `unit`, each fetches its unit's accepted package from the round
+  before.
+
+That is about 500 GB a round, five times as much, or about 450 Mbit/s averaged over 2.5 hours. The
+relay takes it as it takes any package: uploads stream to disk in 1 MiB chunks, hash-checked.
+Prune keeps what the next round's claimants fetch (the last decided round's packages). But
+`--max-package` (2 GiB a file) is passed by the state file at about 270M parameters, and by the
+weights themselves at about 540M.
+
 ## What breaks first, and a fix for each
 
 The fixes are later topics, not this branch.

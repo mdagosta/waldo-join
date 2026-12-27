@@ -117,9 +117,11 @@ reader re-derives it before joining.
   still rests on the hourly self-update. How a segment is written is one of these rules: readers
   re-derive it byte for byte, since comparing meaning would trust waldo-join's small YAML reader to
   see what join sees. A change to it raises `PROTOCOL` (PROTOCOL 5: that reader reads quoted keys, a
-  space before a colon, and a flow collection past blank lines as join does), and a machine keeps
-  the segments it has re-derived through a self-update, so the segment in flight isn't checked again
-  by the new rule.
+  space before a colon, and a flow collection past blank lines as join does; PROTOCOL 6: a roll
+  carries a walk-once segment's pins and drops any segment's `seed:`, a round's decision pins the carried
+  optimizer state, as join's does, and a roll keeps each identity's `hf:` account), and a machine
+  keeps the segments it has re-derived through a self-update, so the segment in flight isn't checked
+  again by the new rule.
 - **Nothing changes in waldo.** join still sees an ordinary run file per segment, pinned by its
   hash in every record.
 
