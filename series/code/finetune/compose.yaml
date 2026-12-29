@@ -1,0 +1,42 @@
+# The fine-tuning recipe for rung 0's code bases: one round of it, which finetune.py runs round after round from a base,
+# each round from the last one's model, and scores after each (README.md). The stage is coding-sft-1 to 3's (py-hello-waldo-v11's)
+# on the final data: python-programs-v8 and the generated TypeScript, Go and Rust sets, v2 (which holds v1's records).
+# finetune.py adds base (none for random init), and puts the index's directory before each corpus path.
+kind: waldo-model-compose
+schema: 1
+interaction:
+  template: user-assistant-v1
+architecture:  # base-20m's: a base of another shape (a grown one) needs its own
+  family: decoder-transformer
+  context_tokens: 1024
+  vocabulary_size: 16384
+  hidden_size: 384
+  intermediate_size: 1024
+  layers: 8
+  attention_heads: 6
+  key_value_heads: 2
+  tie_embeddings: true
+  parameter_dtype: bfloat16
+  tokenizer:
+    artifact_path: ../base-20m/tokenizer.json
+stages:
+  - name: sft
+    type: fine-tuning
+    objective: assistant-response-modeling
+    conversation:
+      template: user-assistant-v1
+      supervised_roles: [assistant]
+    corpora:
+      - path: post-train/sft/python-programs-v8
+      - path: post-train/sft/code-programs-typescript-v2
+      - path: post-train/sft/code-programs-go-v2
+      - path: post-train/sft/code-programs-rust-v2
+    parameters:
+      profile: causal-pretrain-shuffled
+      epochs: 2
+      batch_size: 16
+      sequence_length: 1024
+      learning_rate: 0.0001
+      weight_decay: 0.05
+      evaluation_fraction: 0.05
+      seed: 42

@@ -1,5 +1,5 @@
 .PHONY: test rung0 repo-tokens pin yardstick idle slices slices-composes slices-train slices-merge slices-score slices-table drift \
-	tabs sleeps du heads load flaky ledger
+	tabs sleeps du heads load flaky ledger finetune finetune-score finetune-table finetune-data
 
 PYTHON = uv run --no-project --with pyyaml==6.0.2 python
 INDEX ?= ../waldo-index
@@ -94,6 +94,28 @@ drift:
 	$(PYTHON) tools/slices.py train $(DRIFT)
 	$(PYTHON) tools/slices.py score $(DRIFT)
 	$(PYTHON) tools/slices.py table $(DRIFT)
+
+# The fine-tuning recipe (series/code/finetune/README.md). On the Mac, with WALDO the --waldo build and WALDO_CONFIG the
+# baseline's home, which holds the base: make finetune BASE=<model, or scratch for random init> [ROUNDS=9], round after
+# round, each scored on the held-out and hello-and-counting prompts; a pass cut short goes on with the same command.
+# FINETUNE_INDEX names the index holding the data sets, if not waldito's local one. make finetune-table: every base's
+# rounds. make finetune-score MODEL=<model>: one model on both sets, in FINETUNE/scores. make finetune-data: the
+# TypeScript, Go and Rust sets again, each program v2 added run, and their manifest-backed directories, in FINETUNE_DATA.
+FINETUNE ?= $(HOME)/.waldo/baseline/finetune
+FINETUNE_DATA ?= $(HOME)/.waldo/baseline/finetune-data
+ROUNDS ?= 9
+finetune:
+	$(PYTHON) series/code/finetune/finetune.py train $(BASE) --rounds $(ROUNDS) --dir $(FINETUNE) $(if $(FINETUNE_INDEX),--index $(FINETUNE_INDEX))
+
+finetune-table:
+	$(PYTHON) series/code/finetune/finetune.py table --dir $(FINETUNE)
+
+finetune-score:
+	$(PYTHON) series/code/finetune/finetune.py score $(MODEL) --dir $(FINETUNE)
+
+finetune-data:
+	$(PYTHON) series/code/finetune/gen_code_programs_v2.py $(FINETUNE_DATA)/data --check 1
+	$(PYTHON) series/code/finetune/handoff.py $(FINETUNE_DATA)/data $(FINETUNE_DATA)/handoff v2
 
 # The Mac's read-only checks, tools/look.sh (plans.md, "look"): each tab's last two lines and the relay log's; sleep and wake
 # since a time today (make sleeps SINCE=09:00); a file's headings (make heads FILE=plans.md). du alone writes: its
