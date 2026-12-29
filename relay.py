@@ -44,6 +44,9 @@ MAX_BODY = 1 << 20
 NOT_A_RECORD = "not a record path: runs/<run>/rounds/round-NNNN/{claims,submissions,merges}/<name>.yaml"
 RUSH = 10  # seconds from one commit to a 409's early one; a 409 sooner waits out the rest
 SIGNOFF = re.compile(r"^(.+) <[^<>\s]+>$")
+# Seconds GitHub may send nothing before one call to it gives up: the batch commit and each record's fetch hold the lock.
+# Each call's limit, not a commit's (it retries), and for https remotes: git's own setting doesn't reach an ssh one.
+STALLED = 60
 UNITS = {"spent": "rounds", "spent_tokens": "tokens"}  # a rung's budget, as its sidecar counts it
 WALDO_REPO = "https://github.com/openwaldo/waldo.git"
 
@@ -62,7 +65,7 @@ class GitHub:
         request.add_header("X-GitHub-Api-Version", "2022-11-28")
         request.add_header("Authorization", f"Bearer {token or self.installation_token()}")
         try:
-            with urllib.request.urlopen(request) as response:
+            with urllib.request.urlopen(request, timeout=STALLED) as response:
                 status, raw = response.status, response.read()
         except urllib.error.HTTPError as error:
             status, raw = error.code, error.read()
@@ -116,12 +119,16 @@ class Clone:
     def __init__(self, url, directory, branch):
         self.url, self.directory, self.branch = url, directory, branch
         if not os.path.exists(os.path.join(directory, ".git")):
-            subprocess.run(["git", "clone", "-q", "--no-checkout", url, directory], check=True, capture_output=True)
+            subprocess.run(["git", *self.limits(), "clone", "-q", "--no-checkout", url, directory], check=True, capture_output=True)
         elif self.git("remote", "get-url", "origin") != url:
             raise SystemExit(f"{directory} is a clone of {self.git('remote', 'get-url', 'origin')}, not {url}")
 
+    @staticmethod
+    def limits():
+        return ["-c", "http.lowSpeedLimit=1", "-c", f"http.lowSpeedTime={STALLED}"]
+
     def git(self, *args, env=None, text=None):
-        command = ["git", "-C", self.directory, *args]
+        command = ["git", *self.limits(), "-C", self.directory, *args]
         return subprocess.run(command, check=True, capture_output=True, text=True, input=text, env=env).stdout.strip()
 
     def fetch(self):
@@ -244,6 +251,9 @@ def run_plan_block(plan_text):
     return block if isinstance(block, dict) else {}
 
 
+# Parsed once for all its records: a run file can't change once its rounds begin (edited()), and at 500 identities its
+# parse was most of a record's time under the lock (docs/experiments/relay-at-500.md). Callers only read what it returns.
+@functools.lru_cache(maxsize=256)  # above a series' segments, which a join request reads every one of: 4-6 a day at 500
 def run_plan(plan_text):
     plan = yaml.load(plan_text, Loader=Strings) or {}
     block = plan.get("join") or plan
@@ -672,7 +682,13 @@ class Relay:
             tip, failed = self.clone.git("rev-parse", f"origin/{self.clone.branch}"), False
             if tip == self.seen:
                 return
+            runs = [run for (run,) in self.db.execute("SELECT DISTINCT run FROM segments")]
         head = self.head()  # off the lock, so a slow GitHub holds up no record
+        for run in runs:  # and the segments' records checked: after a restart, every signature, 45 s at 500
+            try:
+                self.records(run)
+            except Exception:
+                pass  # its own series' roll() reads it again, and says why it didn't roll; the other series roll on
         with self.lock:
             for (series,) in self.db.execute("SELECT DISTINCT series FROM segments").fetchall():
                 try:
@@ -859,12 +875,15 @@ class Relay:
     def submit(self, path, record, signature, signoffs):
         if not RECORD.fullmatch(path):
             return 422, {"error": NOT_A_RECORD}
+        run = "/".join(path.split("/")[:2])
+        seen = self.clone.text(f"{run}/run.yaml")  # checked off the lock, against the run file as last fetched
+        refusal, message = check(lambda _: seen, path, record, signature)
         with self.lock:
             self.clone.fetch()
-            refusal, message = check(self.clone.text, path, record, signature)
+            if self.clone.text(f"{run}/run.yaml") != seen:  # announced or changed since: checked again, as it is now
+                refusal, message = check(self.clone.text, path, record, signature)
             if refusal:
                 return 422, {"error": refusal}
-            run = "/".join(path.split("/")[:2])
             ends = self.db.execute("SELECT max(ends_after) FROM segments WHERE run = ?", (run,)).fetchone()[0]
             if ends is not None and int(RECORD.fullmatch(path)[2]) > ends:  # from a waldo-join too old to read the mark
                 return 422, {"error": f"{run} ends after round {ends}, for a newcomer; update waldo-join"}
@@ -882,7 +901,7 @@ class Relay:
                 if twin:
                     return 422, {"error": f"{path} differs only in case from {twin}"}
                 self.db.execute("INSERT INTO queue VALUES (?, ?, ?, ?, ?)", (path, record, signature, message, signoff))
-                self.db.execute("UPDATE segments SET state = 'running' WHERE run = ? AND state = 'open'", ("/".join(path.split("/")[:2]),))
+                self.db.execute("UPDATE segments SET state = 'running' WHERE run = ? AND state = 'open'", (run,))
                 return 201, {"accepted": path}
             queued = self.queued(path)
             rush = self.rush - (self.now() - self.committed) if queued else 0

@@ -841,6 +841,54 @@ class WaldoJoinTest(World):
         bob.sync(page, clone, f"runs/{SEGMENT}", bob.plan(clone, f"runs/{SEGMENT}"), quiet=True)
         self.assertEqual(sorted(path.parent.name for path in waldo_join.Path(store).rglob("model.safetensors")), ["m1", "m5", "u0-r2"])
 
+    # A file the same in many packages, the tokenizer, goes up once a run, not once ever: the relay prunes it with
+    # the rounds that named it, and the next segment's packages need it there again.
+    def test_a_file_in_many_packages_goes_up_again_for_a_new_run(self):
+        self.add_run(SEGMENT, self.keys, "  store: file:///var/tmp/waldo-join\n")
+        self.add_run("python-3", self.keys, "  store: file:///var/tmp/waldo-join\n")
+        self.relay.announce("python", f"runs/{SEGMENT}")
+        self.relay.announce("python", "runs/python-3")
+        store = os.path.join(self.tmp, "alice-store")
+        tokenizer = b'{"vocabulary": 1}\n'
+        digest = hashlib.sha256(tokenizer).hexdigest()
+        alice = self.joiner("alice", store)
+        alice.key = self.keys["alice"]
+        page = json.loads(waldo_join.get(f"{self.url}runs/python"))
+        clone = alice.clone(page)
+        on_relay = os.path.join(self.relay.packages.root, digest)
+        for run in (SEGMENT, "python-3"):
+            os.makedirs(os.path.join(store, run, "alice", "pkg"))
+            with open(os.path.join(store, run, "alice", "pkg", "tokenizer.json"), "wb") as file:
+                file.write(tokenizer)
+            with unittest.mock.patch("builtins.print"):
+                alice.sync(page, clone, f"runs/{run}", alice.plan(clone, f"runs/{run}"), quiet=True)
+            self.assertTrue(os.path.exists(on_relay), run)
+            os.remove(on_relay)  # pruned with the rounds that named it
+
+    # A file the relay refuses (403: a finished run no record pins it in, a key not the run's) is said once, not every
+    # pass; the old uploaded.json's bare digests, from before a file went up once a run, are dropped as it's read.
+    def test_a_refused_upload_is_said_once_and_old_entries_are_dropped(self):
+        self.add_run(SEGMENT, self.keys, "  store: file:///var/tmp/waldo-join\n")
+        self.relay.announce("python", f"runs/{SEGMENT}")
+        self.relay.finish("python")
+        store = os.path.join(self.tmp, "alice-store")
+        os.makedirs(os.path.join(store, SEGMENT, "alice", "pkg"))
+        with open(os.path.join(store, SEGMENT, "alice", "pkg", "model.safetensors"), "wb") as file:
+            file.write(b"weights")
+        alice = self.joiner("alice", store)
+        alice.key = self.keys["alice"]
+        alice.home.mkdir(parents=True, exist_ok=True)
+        (alice.home / "uploaded.json").write_text(json.dumps(["0" * 64]))
+        page = json.loads(waldo_join.get(f"{self.url}runs/python"))
+        clone = alice.clone(page)
+        said = []
+        with unittest.mock.patch.object(waldo_join, "say", lambda text, *args, **options: said.append(text)):
+            for _ in range(2):
+                self.assertEqual(alice.sync(page, clone, f"runs/{SEGMENT}", alice.plan(clone, f"runs/{SEGMENT}"), quiet=True), 0)
+        self.assertEqual(len(said), 1, said)
+        self.assertIn("upload of pkg/model.safetensors refused: 403", said[0])
+        self.assertEqual([entry.split()[0] for entry in json.loads((alice.home / "uploaded.json").read_text())], [f"runs/{SEGMENT}"])
+
     def test_sync_carries_on_when_the_package_host_is_out_of_reach(self):
         self.add_run(SEGMENT, self.keys, "  store: file:///var/tmp/waldo-join\n")
         store = os.path.join(self.tmp, "alice-store")

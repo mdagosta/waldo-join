@@ -199,6 +199,7 @@ def run(n, tmp):
         counted[0] += 1
         return verify(*args, **options)
     relayed.checked.clear()
+    relay.run_plan.cache_clear()
     relay.verify = counting
     try:
         records, seconds = timed(relayed.records, "runs/load-2")
@@ -210,10 +211,11 @@ def run(n, tmp):
     report["reader"] = {"records_seconds": round(seconds, 2), "signature_checks": counted[0], "decided": merge is not None,
                         "decided_seconds": round(decided_seconds, 4), "rolled_seconds": round(rolled_seconds, 4), "rolls_on": following is not None}
 
-    # What each record pays, one at a time, inside the relay's lock: a fetch and reading the run file. Loading waldo-join is
-    # once a relay process (relay.waldo_join is cached), timed here from its file.
+    # What each record pays, one at a time, inside the relay's lock: a fetch; and reading the run file, uncached, which each
+    # record paid until run_plan() was cached and now each run file costs once. Loading waldo-join is once a relay process
+    # (relay.waldo_join is cached), timed here from its file.
     report["per_record"] = {"fetch_seconds": round(timed(clone.fetch)[1], 4),
-                            "run_file_read_seconds": round(timed(relay.run_plan, written)[1], 4), "run_file_bytes": len(written)}
+                            "run_file_read_seconds": round(timed(relay.run_plan.__wrapped__, written)[1], 4), "run_file_bytes": len(written)}
     report["waldo_join_load_seconds"] = round(timed(relay.waldo_join.__wrapped__)[1], 4)
     return report
 

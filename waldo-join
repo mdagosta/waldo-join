@@ -1401,15 +1401,17 @@ class Joiner:
             self.hashes[key] = sha256_file(path)
         return self.hashes[key]
 
+    # Each file in this identity's packages goes up once a run, not once ever: the relay prunes a file with the rounds that
+    # named it, so one the same in many packages (the tokenizer) must go up again for the next run's.
     def sync(self, page, clone, run, plan, quiet=False):
         uploaded_path = self.home / "uploaded.json"
-        uploaded = set(json.loads(uploaded_path.read_text())) if uploaded_path.exists() else set()
+        uploaded = {entry for entry in json.loads(uploaded_path.read_text()) if " " in entry} if uploaded_path.exists() else set()  # not bare digests, from before
         store, name = self.root(plan), plan.get("name")
         mine = Path(self.args.store or store) / name / self.identity if store and isinstance(name, str) and FILE.fullmatch(name) else None
         sent = unsent = 0
         for file in sorted(path for path in mine.glob("*/*") if path.is_file()) if mine else []:
             digest, size = self.digest(file), file.stat().st_size
-            if digest in uploaded:
+            if f"{run} {digest}" in uploaded:
                 continue
             signature = ssh_sign(self.key, f"{digest} {size} {run}\n", PACKAGE_NAMESPACE)
             headers = {"X-Waldo-Run": run, "X-Waldo-Identity": self.identity, "X-Waldo-Signature": base64.b64encode(signature.encode()).decode()}
@@ -1419,6 +1421,10 @@ class Joiner:
                     urllib.request.urlopen(request, timeout=600).close()
                 except urllib.error.HTTPError as error:
                     text = f"upload of {file.parent.name}/{file.name} refused: {error.code} {error.read().decode(errors='replace').strip()}"
+                    if error.code == 403:  # refused for this run for good, so said once
+                        say(text, "error")
+                        uploaded.add(f"{run} {digest}")
+                        continue
                     if error.code != 503:
                         say(text, "error")
                         continue
@@ -1429,7 +1435,7 @@ class Joiner:
                     screen.note(f"upload of {file.parent.name}/{file.name} failed: {error}; trying again after the next pass")
                     unsent += 1
                     continue
-            uploaded.add(digest)
+            uploaded.add(f"{run} {digest}")
             sent += 1
         uploaded_path.write_text(json.dumps(sorted(uploaded)))
         records, _ = self.records(clone, run, plan)

@@ -95,7 +95,7 @@ weights themselves at about 540M.
 
 ## What breaks first, and a fix for each
 
-The fixes are later topics, not this branch.
+The fixes are later topics, not this branch. Fixes 2 and 3 are in since (below).
 
 1. **The package traffic.** Nothing else here comes close to 0.5 Gbit/s bursts and about 100 GB a
    round through one process. *Fix:* keep packages in an object store (S3 or R2, content-addressed
@@ -119,6 +119,23 @@ The fixes are later topics, not this branch.
    4-6 a day. It is a small cost next to the round's records, and fine for now. *Fix, if it
    matters:* list identities once, in the series' requests, and let the segment name only the
    ones dropped and the ones added.
+
+## After fixes 2 and 3 (relay-hardening, 2026-12-29)
+
+`run_plan()` is cached by the run file's text, `submit()` checks a record's signature before it
+takes the lock, and `rolls()` warms the reader pass before it does. The same `make load N=500`, in
+the dev container:
+
+| What | Before | After |
+|---|---|---|
+| A record (`Relay.submit`) | 51 ms mean, 54 ms p95; 1006 took 51 s | 12 ms mean, 14 ms p95; 1006 took 12 s |
+| A join request (`Relay.request`) | 24 ms mean | 15 ms mean |
+| The reader pass, cold (`Relay.records`) | 45 s | 6.0 s, and no longer under the lock |
+| Batch commits, the roll | 2.4 s, 2.8 s; 2.7 s | the same |
+
+A record's 12 ms is the whole call; the signature check (3.3 ms) is now outside the lock, so
+less than 9 ms of it holds the lock. At 1000 the run file's parse would have made a record 88 ms;
+now it stays about the same at any N.
 
 Things that held up at 500:
 - the batch commits (3 a round, under 3 s each);

@@ -50,6 +50,8 @@ you or an agent to follow. `WALDO=<path>` runs your own waldo build instead.
 make test                                           # races, batches and rebases against a local bare repo
 ```
 
+[docs/relay-key.md](docs/relay-key.md) gives the steps to rotate the App's key.
+
 Everything the relay prints goes to `<state>/relay.log` too (`~/.waldo/relay/state/relay.log`), each
 line with a time, rotated at 10 MB.
 

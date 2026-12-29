@@ -9,6 +9,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -352,6 +353,91 @@ class RelayTest(World):
         self.assertEqual(connection.getresponse().status, 200)
         stalled.sendall(b"x" * 99)
         self.assertIn(b" 400 ", stalled.recv(100))
+
+    # GitHub, stalled, holds the relay's one lock no longer than STALLED: the batch commit and every record's fetch run
+    # under it, so a call without a limit would stop every POST /records until GitHub answered.
+    def test_a_stalled_github_gives_up_after_a_while(self):
+        server = socket.socket()
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        self.addCleanup(server.close)
+        held = []
+        threading.Thread(target=lambda: [held.append(server.accept()[0]) for _ in range(2)], daemon=True).start()
+        self.addCleanup(lambda: [connection.close() for connection in held])
+        stalled = f"http://127.0.0.1:{server.getsockname()[1]}"
+        key = os.path.join(self.tmp, "app.pem")
+        open(key, "w").close()
+        github = relay.GitHub("1", "2", key, "a/b", "main")
+        git(self.relay.clone.directory, "remote", "set-url", "origin", f"{stalled}/runs.git")
+        with unittest.mock.patch.object(relay, "API", stalled), unittest.mock.patch.object(relay, "STALLED", 2):
+            for call in (lambda: github.call("GET", "/repos/a/b/git/ref/heads/main", token="t"), self.relay.clone.fetch):
+                raised = []
+
+                def attempt(call=call):
+                    try:
+                        call()
+                    except Exception:
+                        raised.append(True)
+                thread = threading.Thread(target=attempt, daemon=True)
+                thread.start()
+                thread.join(10)  # a call without a limit fails the test here, rather than hanging the suite
+                self.assertFalse(thread.is_alive(), "still waiting on a stalled GitHub after 10 s")
+                self.assertEqual(raised, [True])
+
+    # The record is checked off the lock against the run file as last fetched, and again under it if the fetch changed
+    # it: a run pushed straight to the runs repo takes records at once, and an identity dropped from one loses them.
+    def test_a_run_file_changed_since_the_last_fetch_is_checked_as_it_is_now(self):
+        self.add_run("fresh-1", self.keys)
+        path, text = claim("alice")
+        path, text = path.replace(RUN, "fresh-1"), text.replace(RUN, "fresh-1")
+        self.assertEqual(self.submit(path, text, sign(text, self.keys["alice"]))[0], 201)
+        self.add_run(RUN, {"alice": self.keys["alice"]})
+        path, text = claim("bob")
+        self.assertEqual(self.submit(path, text, sign(text, self.keys["bob"]), ["bob <bob@waldo.invalid>"]),
+                         (422, {"error": f"'bob' is not an identity in run {RUN}"}))
+
+    # One series' run file that won't parse holds up only that series: the others roll, as the relay reads each
+    # series apart (the adversary's, relay-hardening's vet).
+    def test_a_broken_run_file_in_one_series_stalls_no_other_series(self):
+        self.add_run("other-1", self.keys)
+        self.relay.announce("python", f"runs/{RUN}")
+        self.relay.announce("other", "runs/other-1")
+        path, text = claim("alice")
+        self.assertEqual(self.submit(path, text, sign(text, self.keys["alice"]))[0], 201)
+        with self.relay.lock:
+            self.relay.flush()
+        seed = os.path.join(self.tmp, "seed")
+        git(seed, "pull", "-q", "--rebase", "origin", "main")
+        with open(os.path.join(seed, "runs", RUN, "run.yaml"), "a") as file:
+            file.write("  broken: [\n")
+        git(seed, "commit", "-q", "-am", "organizer breaks the run file")
+        git(seed, "push", "-q", "origin", "main")
+        self.relay.checked.clear()  # a restart's
+        rolled = []
+        with unittest.mock.patch.object(relay.Relay, "roll", lambda relay_, series, head=None: rolled.append(series)), \
+                unittest.mock.patch.object(relay.Relay, "prune", lambda relay_: None):
+            self.relay.rolls()
+        self.assertEqual(sorted(rolled), ["other", "python"])
+
+    # At 500 a record's checks held the relay's one lock for 51 ms, 39 of them parsing the run file again
+    # (docs/experiments/relay-at-500.md): its signature is checked before the lock, a restart's reader pass warmed before
+    # it, and the run file parsed once for all its records.
+    def test_signatures_are_checked_off_the_lock_and_the_run_file_parsed_once(self):
+        self.relay.announce("python", f"runs/{RUN}")
+        locked, verify, load = [], relay.verify, relay.yaml.load
+        parses = []
+        watched = lambda *args, **options: locked.append(self.relay.lock.locked()) or verify(*args, **options)
+        counted = lambda text, Loader: parses.append(text.startswith(f"join:\n  name: {RUN}\n")) or load(text, Loader=Loader)
+        with unittest.mock.patch.object(relay, "verify", watched), unittest.mock.patch.object(relay.yaml, "load", counted):
+            for identity, slot in (("alice", "u00-1"), ("bob", "u01-1"), ("alice", "u02-1")):
+                path, text = claim(identity, slot=slot)
+                self.assertEqual(self.submit(path, text, sign(text, self.keys[identity]), [f"{identity} <{identity}@waldo.invalid>"])[0], 201)
+            with self.relay.lock:
+                self.relay.flush()
+            self.relay.checked.clear()  # a restart's
+            self.relay.rolls()
+        self.assertEqual((len(locked), locked.count(True)), (6, 0), "three records checked as they came, then in the reader pass")
+        self.assertEqual(parses.count(True), 1)
 
     def test_409_commits_early_at_most_every_few_seconds(self):
         self.relay.rush = 0.5
