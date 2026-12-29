@@ -1,5 +1,5 @@
 .PHONY: test rung0 repo-tokens pin yardstick idle slices slices-composes slices-train slices-merge slices-score slices-table drift \
-	tabs sleeps du heads load flaky
+	tabs sleeps du heads load flaky ledger
 
 PYTHON = uv run --no-project --with pyyaml==6.0.2 python
 INDEX ?= ../waldo-index
@@ -40,10 +40,17 @@ repo-tokens:
 pin:
 	python3 tools/pin.py $(PLAN)
 
+# Every run's decided rounds with their scores, times and experiments, from a clone of the runs repo (docs/results.md):
+# make ledger RUNS=<clone> [ARGS='--best', '--against <arm>', '--csv' or '--json']
+ledger:
+	$(PYTHON) tools/ledger.py $(RUNS) $(ARGS)
+
 # Score a merge on code-2 round 0's held-out records (docs/experiments/mixed-units.md), as join's closers score: copy it into
 # the baseline's home first, and name that home: WALDO_CONFIG=~/.waldo/baseline/waldo-config.json make yardstick MODEL=<merge>
+# RECORD=<runs clone> also writes its score file there (docs/results.md); RUN= and ROUND= for a model that isn't a run's merge,
+# EXPERIMENT= for a hand model, on no run.
 yardstick:
-	python3 tools/yardstick.py $(MODEL)
+	python3 tools/yardstick.py $(MODEL) $(if $(RECORD),--record $(RECORD)) $(if $(RUN),--run $(RUN)) $(if $(ROUND),--round $(ROUND)) $(if $(EXPERIMENT),--experiment $(EXPERIMENT))
 
 # Each identity's idle time in a segment's rounds (plans.md), from a runs repo clone,
 # pulled first: make idle RUNS=<runs clone> SEGMENTS="code-3 code-4"
