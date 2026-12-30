@@ -13,11 +13,14 @@ the scratch directory, so none of the user's credentials. On top of that, where 
   scratch directory, writes only the scratch directory (and /dev/null), and makes no TCP connection;
   it starts at most PROCESSES more processes and maps at most MEMORY_BYTES privately; and anything it leaves
   running when it ends, in its process group or not, is killed.
-- macOS, with sandbox-exec: no network, no writes outside the scratch directory, and no reading the
-  home folder outside its toolchain.
-Elsewhere only the first part holds. Not covered anywhere: signals to the user's other processes (a
-program can kill the scorer, or anything else of theirs), unix sockets and, on Linux, UDP, reading
-other processes' command lines, and on macOS what a program leaves running outside its process group.
+- macOS, with sandbox-exec, from a profile that denies all it doesn't allow: no network or unix
+  sockets, no writes outside the scratch directory (and /dev/null), no reading the home folder
+  outside its toolchain or any device but a few, no signals but to itself and what it started, and
+  none of the system's services but a few (no Apple Events, so no driving another app); it starts at
+  most PROCESSES more processes, and is stopped once its process group holds MEMORY_BYTES.
+Elsewhere only the first part holds. Not covered: on Linux, signals to the user's other processes (a
+program can kill the scorer, or anything else of theirs), unix sockets and UDP; reading other
+processes' command lines; and on macOS, what a program leaves running outside its process group.
 It limits accidents and the obvious, not a determined escape: keep it to models you'd run anyway.
 """
 import atexit
@@ -30,6 +33,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 FILES = {"python": "main.py", "typescript": "main.ts", "go": "main.go", "rust": "main.rs"}
 OUTPUT_BYTES = 1 << 20
@@ -37,8 +41,13 @@ BUILD_SECONDS = 120  # a first Go build fills the cache with the standard librar
 BUILD_BYTES = 256 << 20  # the largest file a build may write
 SYSTEM = ["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc", "/opt", "/proc", "/sys"]
 DEVICES = ["/dev/null", "/dev/zero", "/dev/random", "/dev/urandom"]  # read; /dev/null written too
-PROCESSES = 512  # more than the user has running when it starts (Linux counts them all against the limit)
+PROCESSES = 512  # more than the user has running when it starts (the limit counts them all)
 MEMORY_BYTES = 4 << 30
+MEMORY_RLIMIT = sys.platform.startswith("linux")  # macOS doesn't hold a process to RLIMIT_DATA: its memory is watched
+WATCH_SECONDS = 0.1
+# The system services a program may look up on macOS: users and groups, logging, temporary directories, notifications.
+SERVICES = ["com.apple.system.opendirectoryd.libinfo", "com.apple.system.logger", "com.apple.logd", "com.apple.bsd.dirhelper",
+            "com.apple.system.notification_center"]
 
 
 def output(command):
@@ -129,16 +138,25 @@ def landlock(reads, writes):
 
 
 def sandbox_profile(reads, writes):
-    """sandbox-exec's profile: no network, writes beneath writes only, and the home folder unread but for reads and writes."""
+    """sandbox-exec's profile, denying what it doesn't allow: running programs, signals and process information within the
+    sandbox, the system's settings, SERVICES, reading the system, writes beneath writes, and the home folder and devices
+    unread but for reads, writes and a few devices."""
     def paths(kind, items):
         return " ".join(f'({kind} "{item}")' for item in items if '"' not in item and "\\" not in item)
     home = os.path.realpath(os.path.expanduser("~"))
+    devices = [*DEVICES, "/dev/dtracehelper"]  # dyld registers a program's probes there
     return "\n".join([
-        "(version 1)", "(allow default)", "(deny network*)",
-        "(deny file-write*)",
-        f'(allow file-write* {paths("subpath", writes)} {paths("literal", ["/dev/null", "/dev/zero", "/dev/dtracehelper"])})',
-        f'(deny file-read-data (subpath "{home}"))',
-        f"(allow file-read-data {paths('subpath', [*reads, *writes])})",  # a subpath names a file too
+        "(version 1)", "(deny default)",
+        "(allow process-fork process-exec file-map-executable sysctl-read)",
+        "(allow signal (target same-sandbox))",
+        "(allow process-info* (target same-sandbox))",
+        f"(allow mach-lookup {paths('global-name', SERVICES)})",
+        '(allow ipc-posix-shm-read-data (ipc-posix-name "apple.shm.notification_center"))',
+        "(allow file-read*)",
+        f'(deny file-read-data (subpath "{home}") (subpath "/dev"))',
+        f"(allow file-read-data {paths('subpath', [*reads, *writes, '/dev/fd'])} {paths('literal', devices)})",  # a subpath names a file too
+        f"(allow file-write* {paths('subpath', [*writes, '/dev/fd'])} {paths('literal', ['/dev/null', '/dev/dtracehelper'])})",
+        '(allow file-ioctl (literal "/dev/dtracehelper"))',
     ])
 
 
@@ -165,8 +183,16 @@ def children():
     return found
 
 
+def listed():
+    """How many processes this user is running, by ps."""
+    found = subprocess.run(["ps", "-A", "-o", "ruid="], capture_output=True, text=True, check=True).stdout.split()
+    return found.count(str(os.getuid()))
+
+
 def processes():
-    """How many processes and threads this user is running (Linux), which RLIMIT_NPROC counts."""
+    """How many processes this user is running, which RLIMIT_NPROC counts: on Linux, with their threads."""
+    if not os.path.isdir("/proc"):
+        return listed()
     count = 0
     for pid in filter(str.isdigit, os.listdir("/proc")):
         try:
@@ -177,6 +203,24 @@ def processes():
     return count
 
 
+def resident(group):
+    """The bytes the process group holds in memory, by ps."""
+    found = subprocess.run(["ps", "-A", "-o", "pgid=,rss="], capture_output=True, text=True, check=True).stdout.split()
+    return sum(int(rss) for pgid, rss in zip(found[::2], found[1::2]) if int(pgid) == group) * 1024
+
+
+def wait(process, timeout):
+    """process's exit code, or None once it runs past timeout, or holds MEMORY_BYTES where no rlimit stops it."""
+    end = time.monotonic() + timeout
+    while (left := end - time.monotonic()) > 0:
+        try:
+            return process.wait(timeout=left if MEMORY_RLIMIT else min(left, WATCH_SECONDS))
+        except subprocess.TimeoutExpired:
+            if not MEMORY_RLIMIT and resident(process.pid) >= MEMORY_BYTES:
+                return None
+    return None
+
+
 def contained(command, scratch, env, reads, writes, timeout, limit):
     """stdout and stderr of a command run in scratch under confinement(), or None if it failed, ran past timeout or wrote
     limit bytes."""
@@ -184,13 +228,14 @@ def contained(command, scratch, env, reads, writes, timeout, limit):
     how = confinement()
     if how == "sandbox-exec":
         command = ["sandbox-exec", "-p", sandbox_profile(reads, writes), *command]
-    adopted = adopting() and children()
-    tasks = processes() + PROCESSES if adopted is not False else None
+    adopted = children() if adopting() else None
+    tasks, most = processes() + PROCESSES, resource.getrlimit(resource.RLIMIT_NPROC)[1]
+    tasks = tasks if most == resource.RLIM_INFINITY else min(tasks, most)
 
     def confine():
         resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
-        if tasks:
-            resource.setrlimit(resource.RLIMIT_NPROC, (tasks, tasks))
+        resource.setrlimit(resource.RLIMIT_NPROC, (tasks, tasks))
+        if MEMORY_RLIMIT:
             resource.setrlimit(resource.RLIMIT_DATA, (MEMORY_BYTES, MEMORY_BYTES))
         if how == "landlock":
             landlock(SYSTEM + reads, writes)
@@ -199,16 +244,14 @@ def contained(command, scratch, env, reads, writes, timeout, limit):
         process = subprocess.Popen(command, cwd=scratch, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                                    preexec_fn=confine, start_new_session=True)
         try:
-            code = process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            code = None
+            code = wait(process, timeout)
         finally:
             try:
                 os.killpg(process.pid, signal.SIGKILL)  # and anything it left running
             except ProcessLookupError:
                 pass
             process.wait()
-            while adopted is not False and (left := children() - adopted):  # what left the group, orphaned to this process
+            while adopted is not None and (left := children() - adopted):  # what left the group, orphaned to this process
                 for pid in left:
                     try:
                         os.kill(pid, signal.SIGKILL)

@@ -36,12 +36,19 @@ def confined(test):
     return unittest.skipUnless(programs.confinement(), "nothing confines a program on this platform")(test)
 
 
-def running(token):
-    """Whether a process with token in its command line is running (Linux, where these tests confine with Landlock)."""
+def sandboxed(test):
+    return unittest.skipUnless(programs.confinement() == "sandbox-exec", "only sandbox-exec confines this")(test)
+
+
+def running(words):
+    """Whether a process whose command line holds words is running: from /proc, or ps where there's none (macOS)."""
+    if not os.path.isdir("/proc"):
+        return any(words in line for line in subprocess.run(["ps", "-A", "-o", "command="], capture_output=True, text=True,
+                                                            check=True).stdout.splitlines())
     for pid in filter(str.isdigit, os.listdir("/proc")):
         try:
             with open(f"/proc/{pid}/cmdline", "rb") as file:
-                if token.encode() in file.read():
+                if words.encode() in file.read().replace(b"\0", b" "):
                     return True
         except OSError:
             pass
@@ -69,7 +76,7 @@ class ProgramsTest(unittest.TestCase):
     def test_a_program_that_leaves_its_process_group_is_stopped_too(self):
         self.assertIsNone(programs.run("python", "import os\nif os.fork() == 0:\n    os.setsid()\n    os.execvp('sleep', ['sleep', '31.4159'])\n"
                                                  "os.wait()\n", timeout=1))
-        self.assertFalse(running("sleep\x0031.4159"))
+        self.assertFalse(running("sleep 31.4159"))
 
     def test_a_program_that_writes_too_much_is_stopped_at_once(self):
         began = time.monotonic()
@@ -136,6 +143,50 @@ class ProgramsTest(unittest.TestCase):
     @unittest.skipUnless(sys.platform.startswith("linux"), "macOS doesn't hold a process to RLIMIT_DATA")
     def test_a_program_takes_only_so_much_memory(self):
         self.assertIsNone(programs.run("python", "import mmap\nmmap.mmap(-1, 16 << 30, flags=mmap.MAP_PRIVATE)\n"))
+
+    def test_a_program_holding_too_much_memory_is_stopped_where_no_rlimit_holds_it(self):
+        began = time.monotonic()
+        with unittest.mock.patch.object(programs, "MEMORY_RLIMIT", False), unittest.mock.patch.object(programs, "MEMORY_BYTES", 128 << 20):
+            self.assertIsNone(programs.run("python", 'import time\nheld = b"x" * (512 << 20)\ntime.sleep(30)\n', timeout=20))
+            self.assertEqual(programs.run("python", 'print("small")\n'), ("small\n", ""))
+        self.assertLess(time.monotonic() - began, 10)  # by the watch, not the timeout
+
+    @unittest.skipUnless(os.path.isdir("/proc"), "checked against /proc")
+    def test_ps_counts_the_users_processes(self):
+        mine = sum(1 for pid in filter(str.isdigit, os.listdir("/proc")) if os.stat(f"/proc/{pid}").st_uid == os.getuid())
+        self.assertLess(abs(programs.listed() - mine), 10)
+
+    def test_the_macos_profile_denies_what_it_doesnt_allow(self):
+        profile = programs.sandbox_profile(["/opt/tool"], ["/scratch"])
+        self.assertIn("(deny default)", profile)
+        self.assertNotIn("(allow default)", profile)
+        self.assertNotIn("/dev/tty", profile)
+        looked_up = next(line for line in profile.splitlines() if "mach-lookup" in line)
+        self.assertEqual(looked_up, "(allow mach-lookup " + " ".join(f'(global-name "{name}")' for name in programs.SERVICES) + ")")
+
+    @sandboxed
+    def test_a_program_reaches_no_other_app(self):
+        # osascript drives an app by Apple Events, through these two services: here they can't be found.
+        ran = programs.run("python", "import ctypes\nsystem = ctypes.CDLL('/usr/lib/libSystem.B.dylib')\n"
+                                     "port = ctypes.c_uint.in_dll(system, 'bootstrap_port')\nfound = ctypes.c_uint()\n"
+                                     "for name in (b'com.apple.coreservices.appleevents', b'com.apple.coreservices.launchservicesd'):\n"
+                                     "    print(system.bootstrap_look_up(port, name, ctypes.byref(found)))\n")
+        self.assertIsNotNone(ran)
+        self.assertNotIn("0", ran[0].split())
+
+    @sandboxed
+    def test_a_program_signals_nothing_outside_it(self):
+        self.assertEqual(programs.run("python", "import os\ntry:\n    os.kill(os.getppid(), 0)\n    print('reached')\n"
+                                                "except PermissionError:\n    print('refused')\n"), ("refused\n", ""))
+
+    @sandboxed
+    def test_a_program_connects_to_no_unix_socket(self):
+        with tempfile.TemporaryDirectory(dir="/tmp") as place, socket.socket(socket.AF_UNIX) as listener:
+            path = os.path.join(place, "s")
+            listener.bind(path)
+            listener.listen()
+            self.assertEqual(programs.run("python", f"import socket\ntry:\n    socket.socket(socket.AF_UNIX).connect({path!r})\n"
+                                                    "    print('reached')\nexcept OSError:\n    print('refused')\n"), ("refused\n", ""))
 
     @confined
     def test_a_program_makes_no_connection(self):

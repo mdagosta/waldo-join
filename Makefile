@@ -113,6 +113,10 @@ finetune-table:
 finetune-score:
 	$(PYTHON) series/code/finetune/finetune.py score $(MODEL) --dir $(FINETUNE)
 
+# On the Mac: what sandbox-exec refused the last 10 minutes, as when a language fails `make test` under programs.py's profile.
+finetune-denials:
+	log show --last 10m --style compact --predicate 'sender == "Sandbox"'
+
 finetune-data:
 	$(PYTHON) series/code/finetune/gen_code_programs_v2.py $(FINETUNE_DATA)/data --check 1
 	$(PYTHON) series/code/finetune/handoff.py $(FINETUNE_DATA)/data $(FINETUNE_DATA)/handoff v2

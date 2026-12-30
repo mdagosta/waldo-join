@@ -56,10 +56,13 @@ strips the types), Go built then run, Rust with `rustc` (edition 2015, a debug b
 directory, a timeout over its whole process group, 1 MB of output and none of the user's environment. On Linux, Landlock
 keeps it to reading the system, its toolchain's own files and the scratch directory, writing only there, and no TCP;
 it starts at most 512 more processes, maps at most 4 GB privately, and whatever it leaves running is killed, in its
-process group or not. On macOS, `sandbox-exec` denies the network, writes outside the scratch directory and reading the
-home folder. Not covered: signals to your other processes (an answer can kill the scorer, or anything else of yours),
-unix sockets, UDP on Linux, other processes' command lines, and on macOS what an answer leaves running outside its
-process group. It keeps accidents and the obvious out, not a determined escape: run it on models you'd run anyway. A
+process group or not. On macOS, `sandbox-exec` runs it under a profile that denies whatever it doesn't allow: no
+network or unix sockets, no writes outside the scratch directory, no reading the home folder or devices, no signals
+outside the sandbox, and only a few system services, so no Apple Events (`osascript` can't drive another app); it starts
+at most 512 more processes, and is stopped once its process group holds 4 GB. Should a language fail there under the
+profile, `make finetune-denials` shows what it was refused. Not covered: on Linux, signals to your other processes (an
+answer can kill the scorer, or anything else of yours), unix sockets and UDP; other processes' command lines; and on
+macOS, what an answer leaves running outside its process group. It keeps accidents and the obvious out, not a determined escape: run it on models you'd run anyway. A
 language whose toolchain isn't installed is skipped, and said; where nothing confines the programs, `score.py` says so.
 
 ## The evidence
