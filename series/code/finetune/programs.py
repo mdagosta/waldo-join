@@ -14,14 +14,21 @@ the scratch directory, so none of the user's credentials. On top of that, where 
   it starts at most PROCESSES more processes and maps at most MEMORY_BYTES privately; and anything it leaves
   running when it ends, in its process group or not, is killed.
 - macOS, with sandbox-exec, from a profile that denies all it doesn't allow: no network or unix
-  sockets, no writes outside the scratch directory (and /dev/null), no reading the home folder
-  outside its toolchain or any device but a few, no signals but to itself and what it started, and
-  none of the system's services but a few (no Apple Events, so no driving another app); it starts at
-  most PROCESSES more processes, and is stopped once its process group holds MEMORY_BYTES.
+  sockets, no reading files' contents but beneath the system's paths (MAC_SYSTEM), its toolchain
+  and the scratch directory (any file's name, size and dates still), no writes outside the scratch
+  directory (and /dev/null), no devices but a few, no signals but to itself and what it started,
+  and none of the system's services but a few (no Apple Events, so no driving another app); it
+  starts at most PROCESSES more processes; its processes, followed by parent every WATCH_SECONDS,
+  are stopped once they hold MEMORY_BYTES and killed when it ends, and each thread of theirs is sent
+  SIGXCPU after the phase's timeout in CPU time.
 Elsewhere only the first part holds. Not covered: on Linux, signals to the user's other processes (a
 program can kill the scorer, or anything else of theirs), unix sockets and UDP; reading other
-processes' command lines; and on macOS, what a program leaves running outside its process group.
-It limits accidents and the obvious, not a determined escape: keep it to models you'd run anyway.
+processes' command lines; and on macOS, a process the following misses: one orphaned before any
+look (as a double fork's grandchild, if its middle process ends fast), or forked during the final
+kill. It runs on under the sandbox, and SIGXCPU stops it only if it doesn't ignore the signal (a Go
+program does), each thread on its own count; if it writes into the scratch directory as that's
+removed, the scoring run can end.
+It limits accidents, not a determined escape: keep it to models you'd run anyway.
 """
 import atexit
 import ctypes
@@ -41,9 +48,13 @@ BUILD_SECONDS = 120  # a first Go build fills the cache with the standard librar
 BUILD_BYTES = 256 << 20  # the largest file a build may write
 SYSTEM = ["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc", "/opt", "/proc", "/sys"]
 DEVICES = ["/dev/null", "/dev/zero", "/dev/random", "/dev/urandom"]  # read; /dev/null written too
+# What every program on macOS reads: the system, Homebrew's /opt, the time zones /etc/localtime names, /bin/sh's choice of
+# shell, and the command line tools, where the linker cc runs is.
+MAC_SYSTEM = ["/System", "/usr", "/bin", "/sbin", "/opt", "/private/etc", "/private/var/db/timezone", "/private/var/select",
+              "/private/var/db/xcode_select_link", "/Library/Developer"]
 PROCESSES = 512  # more than the user has running when it starts (the limit counts them all)
 MEMORY_BYTES = 4 << 30
-MEMORY_RLIMIT = sys.platform.startswith("linux")  # macOS doesn't hold a process to RLIMIT_DATA: its memory is watched
+MEMORY_RLIMIT = sys.platform.startswith("linux")  # macOS doesn't hold a process to RLIMIT_DATA: its memory is followed
 WATCH_SECONDS = 0.1
 # The system services a program may look up on macOS: users and groups, logging, temporary directories, notifications.
 SERVICES = ["com.apple.system.opendirectoryd.libinfo", "com.apple.system.logger", "com.apple.logd", "com.apple.bsd.dirhelper",
@@ -139,12 +150,15 @@ def landlock(reads, writes):
 
 def sandbox_profile(reads, writes):
     """sandbox-exec's profile, denying what it doesn't allow: running programs, signals and process information within the
-    sandbox, the system's settings, SERVICES, reading the system, writes beneath writes, and the home folder and devices
-    unread but for reads, writes and a few devices."""
+    sandbox, the system's settings, SERVICES, reads beneath MAC_SYSTEM, reads, writes and a few devices, any file's
+    metadata, and writes beneath writes."""
     def paths(kind, items):
         return " ".join(f'({kind} "{item}")' for item in items if '"' not in item and "\\" not in item)
-    home = os.path.realpath(os.path.expanduser("~"))
     devices = [*DEVICES, "/dev/dtracehelper"]  # dyld registers a program's probes there
+    literals = ["/", *devices]  # the root itself, not beneath it: every program lists it
+    # Xcode's, if it's the one selected, and what its toolchain loads beside it
+    link = "/private/var/db/xcode_select_link"
+    developer = [os.path.dirname(os.path.realpath(link))] if os.path.lexists(link) else []
     return "\n".join([
         "(version 1)", "(deny default)",
         "(allow process-fork process-exec file-map-executable sysctl-read)",
@@ -152,9 +166,8 @@ def sandbox_profile(reads, writes):
         "(allow process-info* (target same-sandbox))",
         f"(allow mach-lookup {paths('global-name', SERVICES)})",
         '(allow ipc-posix-shm-read-data (ipc-posix-name "apple.shm.notification_center"))',
-        "(allow file-read*)",
-        f'(deny file-read-data (subpath "{home}") (subpath "/dev"))',
-        f"(allow file-read-data {paths('subpath', [*reads, *writes, '/dev/fd'])} {paths('literal', devices)})",  # a subpath names a file too
+        "(allow file-read-metadata)",
+        f"(allow file-read* {paths('subpath', [*MAC_SYSTEM, *developer, *reads, *writes, '/dev/fd'])} {paths('literal', literals)})",  # a subpath names a file too
         f"(allow file-write* {paths('subpath', [*writes, '/dev/fd'])} {paths('literal', ['/dev/null', '/dev/dtracehelper'])})",
         '(allow file-ioctl (literal "/dev/dtracehelper"))',
     ])
@@ -203,22 +216,46 @@ def processes():
     return count
 
 
-def resident(group):
-    """The bytes the process group holds in memory, by ps."""
-    found = subprocess.run(["ps", "-A", "-o", "pgid=,rss="], capture_output=True, text=True, check=True).stdout.split()
-    return sum(int(rss) for pgid, rss in zip(found[::2], found[1::2]) if int(pgid) == group) * 1024
+def follow(root, seen):
+    """Adds to seen, pid: start, each process now descending from root or from one seen, though it left the process group
+    or its parent ended, by ps; and gives the bytes the ones still running hold in memory."""
+    table = {}
+    for line in subprocess.run(["ps", "-A", "-o", "pid=,ppid=,rss=,lstart="], capture_output=True, text=True,
+                               check=True).stdout.splitlines():
+        pid, ppid, rss, start = line.split(None, 3)
+        table[int(pid)] = int(ppid), int(rss) * 1024, start
+    if root in table:
+        seen.setdefault(root, table[root][2])
+    while found := {pid: start for pid, (ppid, _, start) in table.items()
+                    if pid not in seen and ppid in table and seen.get(ppid) == table[ppid][2]}:
+        seen.update(found)
+    return sum(rss for pid, (_, rss, start) in table.items() if seen.get(pid) == start)
 
 
-def wait(process, timeout):
-    """process's exit code, or None once it runs past timeout, or holds MEMORY_BYTES where no rlimit stops it."""
+def wait(process, timeout, seen):
+    """process's exit code, or None once it runs past timeout, or holds MEMORY_BYTES where no rlimit stops it; seen, if not
+    None, follows its processes meanwhile."""
     end = time.monotonic() + timeout
+    watching = seen is not None or not MEMORY_RLIMIT
     while (left := end - time.monotonic()) > 0:
         try:
-            return process.wait(timeout=left if MEMORY_RLIMIT else min(left, WATCH_SECONDS))
+            return process.wait(timeout=min(left, WATCH_SECONDS) if watching else left)
         except subprocess.TimeoutExpired:
-            if not MEMORY_RLIMIT and resident(process.pid) >= MEMORY_BYTES:
+            if watching and follow(process.pid, seen if seen is not None else {}) >= MEMORY_BYTES:
                 return None
     return None
+
+
+def kill(seen):
+    """Kills each process in seen still running, as ps last saw it started, and reaps it if it's this process's."""
+    for line in subprocess.run(["ps", "-A", "-o", "pid=,lstart="], capture_output=True, text=True, check=True).stdout.splitlines():
+        pid, start = line.split(None, 1)
+        if seen.get(int(pid)) == start:
+            try:
+                os.kill(int(pid), signal.SIGKILL)
+                os.waitpid(int(pid), 0)
+            except (ProcessLookupError, ChildProcessError):
+                pass
 
 
 def contained(command, scratch, env, reads, writes, timeout, limit):
@@ -232,8 +269,12 @@ def contained(command, scratch, env, reads, writes, timeout, limit):
     tasks, most = processes() + PROCESSES, resource.getrlimit(resource.RLIMIT_NPROC)[1]
     tasks = tasks if most == resource.RLIM_INFINITY else min(tasks, most)
 
+    seen = None if adopted is not None else {}  # where nothing adopts what leaves the group, its processes are followed
+
     def confine():
         resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+        if seen is not None:  # for what escapes the following; where processes are adopted, a parallel answer keeps its score
+            resource.setrlimit(resource.RLIMIT_CPU, (timeout, timeout + 1))
         resource.setrlimit(resource.RLIMIT_NPROC, (tasks, tasks))
         if MEMORY_RLIMIT:
             resource.setrlimit(resource.RLIMIT_DATA, (MEMORY_BYTES, MEMORY_BYTES))
@@ -244,12 +285,19 @@ def contained(command, scratch, env, reads, writes, timeout, limit):
         process = subprocess.Popen(command, cwd=scratch, env=env, stdin=subprocess.DEVNULL, stdout=out, stderr=err,
                                    preexec_fn=confine, start_new_session=True)
         try:
-            code = wait(process, timeout)
+            code = wait(process, timeout, seen)
         finally:
+            if seen is not None:
+                follow(process.pid, seen)
             try:
                 os.killpg(process.pid, signal.SIGKILL)  # and anything it left running
             except ProcessLookupError:
                 pass
+            except PermissionError:  # macOS's answer for a group holding only its ended, unreaped leader
+                if process.poll() is None:
+                    raise
+            if seen is not None:
+                kill(seen)
             process.wait()
             while adopted is not None and (left := children() - adopted):  # what left the group, orphaned to this process
                 for pid in left:

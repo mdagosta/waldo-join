@@ -1,4 +1,5 @@
 import json
+import resource
 import os
 import shutil
 import socket
@@ -72,11 +73,38 @@ class ProgramsTest(unittest.TestCase):
         self.assertLess(time.monotonic() - began, 5)
         self.assertFalse(running("# left-1"))
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "only Linux reaps what leaves the process group")
     def test_a_program_that_leaves_its_process_group_is_stopped_too(self):
-        self.assertIsNone(programs.run("python", "import os\nif os.fork() == 0:\n    os.setsid()\n    os.execvp('sleep', ['sleep', '31.4159'])\n"
-                                                 "os.wait()\n", timeout=1))
-        self.assertFalse(running("sleep 31.4159"))
+        adopting = programs.adopting
+        for followed in (False, True):  # macOS follows by parent; Linux adopts, and follows here too
+            with self.subTest(followed=followed), unittest.mock.patch.object(programs, "adopting", lambda: not followed and adopting()):
+                self.assertIsNone(programs.run("python", "import os\nif os.fork() == 0:\n    os.setsid()\n    os.execvp('sleep', ['sleep', '31.4159'])\n"
+                                                         "os.wait()\n", timeout=1))
+                self.assertFalse(running("sleep 31.4159"))
+
+    def test_a_program_whose_middle_process_leaves_is_stopped_too(self):
+        adopting = programs.adopting
+        for followed in (False, True):
+            with self.subTest(followed=followed), unittest.mock.patch.object(programs, "adopting", lambda: not followed and adopting()):
+                self.assertIsNone(programs.run("python", "import os, time\nif os.fork() == 0:\n    os.setsid()\n    if os.fork() == 0:\n"
+                                                         "        os.execvp('sleep', ['sleep', '31.4158'])\n    time.sleep(0.5)\n    os._exit(0)\n"
+                                                         "time.sleep(30)\n", timeout=2))
+                self.assertFalse(running("sleep 31.4158"))
+
+    def test_a_program_already_ended_when_its_group_is_killed_is_no_error(self):
+        # macOS answers killpg with EPERM, not ESRCH, when the group holds only its unreaped leader (the Mac, 2026-12-31).
+        def ended(group, signal):
+            raise PermissionError(1, "Operation not permitted")
+        with unittest.mock.patch.object(programs.os, "killpg", ended):
+            self.assertEqual(programs.run("python", 'print("done")\n'), ("done\n", ""))
+
+    def test_a_followed_program_gets_its_timeout_in_cpu_time(self):
+        # Only where its processes are followed (macOS): where they're adopted (Linux), a parallel answer keeps its score.
+        adopting, limit = programs.adopting, "import resource\nprint(resource.getrlimit(resource.RLIMIT_CPU)[0])\n"
+        for followed, expected in ((True, "7\n"), (False, f"{resource.RLIM_INFINITY}\n")):
+            with self.subTest(followed=followed), unittest.mock.patch.object(programs, "adopting", lambda: not followed and adopting()):
+                if not followed and not adopting():
+                    continue  # nothing adopts here: always followed
+                self.assertEqual(programs.run("python", limit, timeout=7), (expected, ""))
 
     def test_a_program_that_writes_too_much_is_stopped_at_once(self):
         began = time.monotonic()
@@ -103,6 +131,15 @@ class ProgramsTest(unittest.TestCase):
             secret.write("secret")
             secret.flush()
             self.assertIsNone(programs.run("python", f"print(open({secret.name!r}).read())\n"))
+
+    @confined
+    def test_a_program_reads_nothing_beside_its_directory(self):
+        for place in sorted({tempfile.gettempdir(), "/tmp"}):  # where its scratch directory is made, and the shared one
+            with self.subTest(place), tempfile.NamedTemporaryFile("w", dir=place, prefix=".finetune-test-") as bait:
+                bait.write("secret")
+                bait.flush()
+                ran = programs.run("python", f"print(open({bait.name!r}).read())\n")
+                self.assertNotIn("secret", ran[0] if ran else "")
 
     @confined
     def test_a_program_reads_nothing_beside_its_toolchain(self):
@@ -161,6 +198,10 @@ class ProgramsTest(unittest.TestCase):
         self.assertIn("(deny default)", profile)
         self.assertNotIn("(allow default)", profile)
         self.assertNotIn("/dev/tty", profile)
+        self.assertNotIn("(allow file-read*)", profile.splitlines())  # reads only beneath its paths
+        read = next(line for line in profile.splitlines() if line.startswith("(allow file-read* "))
+        self.assertIn('(literal "/")', read)  # the root itself, which every program lists (the Mac, 2026-12-30)
+        self.assertNotIn('(subpath "/")', read)
         looked_up = next(line for line in profile.splitlines() if "mach-lookup" in line)
         self.assertEqual(looked_up, "(allow mach-lookup " + " ".join(f'(global-name "{name}")' for name in programs.SERVICES) + ")")
 

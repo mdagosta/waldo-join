@@ -57,12 +57,17 @@ directory, a timeout over its whole process group, 1 MB of output and none of th
 keeps it to reading the system, its toolchain's own files and the scratch directory, writing only there, and no TCP;
 it starts at most 512 more processes, maps at most 4 GB privately, and whatever it leaves running is killed, in its
 process group or not. On macOS, `sandbox-exec` runs it under a profile that denies whatever it doesn't allow: no
-network or unix sockets, no writes outside the scratch directory, no reading the home folder or devices, no signals
-outside the sandbox, and only a few system services, so no Apple Events (`osascript` can't drive another app); it starts
-at most 512 more processes, and is stopped once its process group holds 4 GB. Should a language fail there under the
+network or unix sockets, no reads but of the system, its toolchain and the scratch directory, no writes outside the
+scratch directory, no devices but a few, no signals outside the sandbox, and only a few system services, so no Apple
+Events (`osascript` can't drive another app); any file's name, size and dates are still readable. It starts at most 512
+more processes, and its processes, followed by parent every 0.1 s, are stopped once they hold 4 GB and killed when it
+ends; each of their threads is sent SIGXCPU after its timeout in CPU time. Should a language fail on macOS under the
 profile, `make finetune-denials` shows what it was refused. Not covered: on Linux, signals to your other processes (an
 answer can kill the scorer, or anything else of yours), unix sockets and UDP; other processes' command lines; and on
-macOS, what an answer leaves running outside its process group. It keeps accidents and the obvious out, not a determined escape: run it on models you'd run anyway. A
+macOS, a process the following misses (orphaned before any look, as a fast double fork's grandchild, or forked during
+the final kill): it runs on under the sandbox, SIGXCPU stops it only if it doesn't ignore it (Go programs do), and if
+it writes into the scratch directory as that's removed, the scoring run can end.
+It's for accidents, not a determined escape: run it on models you'd run anyway. A
 language whose toolchain isn't installed is skipped, and said; where nothing confines the programs, `score.py` says so.
 
 ## The evidence
