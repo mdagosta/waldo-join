@@ -2210,9 +2210,15 @@ class Joiner:
         if not (here / ".git").exists() or git("symbolic-ref", "-q", "--short", "HEAD").stdout.strip() != "main" \
                 or git("status", "--porcelain", "--untracked-files=no").stdout.strip():
             return screen.note("update: this checkout isn't a clean main; not updating it")
-        if git("fetch", "-q", UPDATE_REPO, "main").returncode:
+        # Into a ref of this process's own, as FETCH_HEAD is every fetch's in this checkout: read once, and only its hash used.
+        ref = f"refs/waldo-join/update-{os.getpid()}"
+        if git("fetch", "-q", UPDATE_REPO, f"+main:{ref}").returncode:
             return screen.note(f"update: can't fetch {UPDATE_REPO}; trying again in an hour")
-        head, new = git("rev-parse", "HEAD").stdout.strip(), git("rev-parse", "FETCH_HEAD").stdout.strip()
+        fetched = git("rev-parse", "--verify", "-q", f"{ref}^{{commit}}")
+        git("update-ref", "-d", ref)
+        head, new = git("rev-parse", "HEAD").stdout.strip(), fetched.stdout.strip()
+        if fetched.returncode or not new:
+            return screen.note("update: can't read the commit fetched; trying again in an hour")
         if self.started == new or git("merge-base", "--is-ancestor", self.started, new).returncode:
             return None
         if head != new:  # another waldo-join on this checkout may have moved it already, checked
@@ -2233,7 +2239,8 @@ class Joiner:
                 return say(f"waldo-join {new[:7]} failed its check; {self.started[:7]} keeps running and tries again in an hour", "update")
             if git("merge", "-q", "--ff-only", new).returncode:
                 return screen.note(f"update: can't fast-forward to {new[:7]}; trying again later")
-        say(f"waldo-join updated {self.started[:7]} -> {self.version(new)}; restarting", "update")
+        # What runs: another waldo-join on this checkout may have fast-forwarded it past new, checked, meanwhile.
+        say(f"waldo-join updated {self.started[:7]} -> {self.version(git('rev-parse', 'HEAD').stdout.strip())}; restarting", "update")
         os.environ["WALDO_JOIN_LEVEL"] = f"{self.level:.4f}"
         os.execv(sys.executable, [sys.executable, str(here / "waldo-join"), *sys.argv[1:]])
 

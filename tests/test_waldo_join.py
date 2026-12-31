@@ -1185,17 +1185,51 @@ class WaldoJoinTest(World):
             with self.assertRaisesRegex(SystemExit, "can't clone waldo .*; check the network, or set WALDO="):
                 offline.check()
 
-    def test_it_updates_itself_and_keeps_running_past_a_bad_version(self):
-        self.relay.announce("python", f"runs/{RUN}")
-        upstream, checkout = os.path.join(self.tmp, "waldo-join.git"), os.path.join(self.tmp, "waldo-join")
-        git(self.tmp, "init", "-q", "-b", "main", checkout)
+    def updatable(self, place="", object_format="sha1"):
+        """A waldo-join checkout on main, its upstream, its first commit, and a clone of the upstream to push from."""
+        upstream, checkout, work = (os.path.join(self.tmp, place, name) for name in ("waldo-join.git", "waldo-join", "work"))
+        git(self.tmp, "init", "-q", "-b", "main", f"--object-format={object_format}", checkout)
         for name in ("waldo-join", "git-remote-relay"):
             shutil.copy2(os.path.join(ROOT, name), checkout)
         git(checkout, "add", ".")
         git(checkout, "commit", "-q", "-m", "first")
         git(self.tmp, "clone", "-q", "--bare", checkout, upstream)
-        work = os.path.join(self.tmp, "work")
         git(self.tmp, "clone", "-q", upstream, work)
+        return upstream, checkout, git(checkout, "rev-parse", "HEAD").stdout.strip(), work
+
+    def push(self, work, subject, branch="main"):
+        git(work, "commit", "-q", "--allow-empty", "-m", subject)
+        git(work, "push", "-q", "origin", f"HEAD:{branch}")
+        return git(work, "rev-parse", "HEAD").stdout.strip()
+
+    def update(self, checkout, upstream, started, between=None):
+        """alice's update() of checkout from upstream, between(command) run after each git command it runs; what it noted,
+        said and restarted."""
+        alice = self.joiner("alice", None)
+        alice.started, noted, said, restarted, inside = started, [], [], [], []
+        run = subprocess.run
+
+        def watched(command, *rest, **options):
+            done = run(command, *rest, **options)
+            if between and not inside:  # not for the git commands between runs itself
+                inside.append(True)
+                try:
+                    between(command)
+                finally:
+                    inside.pop()
+            return done
+        with unittest.mock.patch.object(waldo_join, "__file__", os.path.join(checkout, "waldo-join")), \
+                unittest.mock.patch.object(waldo_join, "UPDATE_REPO", upstream), \
+                unittest.mock.patch.object(waldo_join.subprocess, "run", watched), \
+                unittest.mock.patch.object(waldo_join.screen, "note", lambda text, *rest: noted.append(text)), \
+                unittest.mock.patch.object(waldo_join, "say", lambda text, *rest: said.append(text)), \
+                unittest.mock.patch.object(waldo_join.os, "execv", lambda *args: restarted.append(args)):
+            alice.update()
+        return noted, said, restarted
+
+    def test_it_updates_itself_and_keeps_running_past_a_bad_version(self):
+        self.relay.announce("python", f"runs/{RUN}")
+        upstream, checkout, _, work = self.updatable()
         os.chmod(os.path.join(work, "git-remote-relay"), 0o644)  # its --check fails without the helper
         git(work, "commit", "-q", "-am", "broken")
         git(work, "push", "-q", "origin", "main")
@@ -1219,26 +1253,53 @@ class WaldoJoinTest(World):
 
     def test_two_processes_on_one_checkout_both_restart_on_an_update(self):
         self.relay.announce("python", f"runs/{RUN}")
-        upstream, checkout = os.path.join(self.tmp, "waldo-join.git"), os.path.join(self.tmp, "waldo-join")
-        git(self.tmp, "init", "-q", "-b", "main", checkout)
-        for name in ("waldo-join", "git-remote-relay"):
-            shutil.copy2(os.path.join(ROOT, name), checkout)
-        git(checkout, "add", ".")
-        git(checkout, "commit", "-q", "-m", "first")
-        first = git(checkout, "rev-parse", "HEAD").stdout.strip()
-        git(self.tmp, "clone", "-q", "--bare", checkout, upstream)
+        upstream, checkout, first, work = self.updatable()
         machines = {identity: self.machine(identity, update=(checkout, upstream)) for identity in ("alice", "bob")}
         self.until(lambda: all("its log, for you" in self.output(root) for root, _ in machines.values()), "both to start")
-        work = os.path.join(self.tmp, "work")
-        git(self.tmp, "clone", "-q", upstream, work)
-        git(work, "commit", "-q", "--allow-empty", "-m", "second")
-        git(work, "push", "-q", "origin", "main")
-        second = git(work, "rev-parse", "HEAD").stdout.strip()
+        second = self.push(work, "second")
         for root, process in machines.values():
             self.until(lambda: f"waldo-join updated {first[:7]} -> {second[:7]} (second); restarting" in self.output(root), "each to restart, not only the first")
             self.until(lambda: self.output(root).count("its log, for you") == 2, "the restarted process to run")
             process.kill()
             process.wait()
+
+    def test_an_update_goes_to_upstream_main_whatever_else_is_fetched_in_the_checkout(self):
+        # FETCH_HEAD is every fetch's in a checkout: another branch fetched just after, or a fetch still writing it (emptied).
+        def experiment(checkout, upstream):
+            return lambda command: git(checkout, "fetch", "-q", upstream, "experiment")
+
+        def writing(checkout, upstream):
+            return lambda command: open(os.path.join(checkout, ".git", "FETCH_HEAD"), "w").close()
+        for name, between in (("experiment", experiment), ("writing", writing)):
+            with self.subTest(name):
+                upstream, checkout, first, work = self.updatable(name)
+                second = self.push(work, "second")
+                self.push(work, "experiment, not on main", "experiment")
+                fetched = lambda command, other=between(checkout, upstream): "fetch" in command and other(command)
+                noted, said, restarted = self.update(checkout, upstream, first, fetched)
+                self.assertEqual(said, [f"waldo-join updated {first[:7]} -> {second[:7]} (second); restarting"], noted)
+                self.assertEqual(len(restarted), 1)
+                self.assertEqual(git(checkout, "rev-parse", "HEAD").stdout.strip(), second)
+
+    def test_an_update_says_the_commit_that_runs(self):
+        # Another waldo-join on the checkout checks and fast-forwards to a newer commit while this one checks its own.
+        upstream, checkout, first, work = self.updatable()
+        self.push(work, "second")
+        third = []
+
+        def overtaken(command):  # once this one's check of second is done, the other fast-forwards to third
+            if "worktree" in command and "remove" in command:
+                third.append(self.push(work, "third"))
+                git(checkout, "fetch", "-q", upstream, "main")
+                git(checkout, "merge", "-q", "--ff-only", "FETCH_HEAD")
+        noted, said, restarted = self.update(checkout, upstream, first, overtaken)
+        self.assertEqual(said, [f"waldo-join updated {first[:7]} -> {third[0][:7]} (third); restarting"], noted)
+
+    def test_a_sha256_checkout_updates(self):
+        upstream, checkout, first, work = self.updatable(object_format="sha256")
+        second = self.push(work, "second")
+        noted, said, restarted = self.update(checkout, upstream, first)
+        self.assertEqual(said, [f"waldo-join updated {first[:7]} -> {second[:7]} (second); restarting"], noted)
 
     def test_a_clone_made_while_the_runs_repo_was_empty_reads_it_later(self):
         empty = os.path.join(self.tmp, "empty", "runs.git")
