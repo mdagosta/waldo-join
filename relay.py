@@ -1166,11 +1166,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app-id", help="commit as this GitHub App; without it, commit by pushing to --url")
     parser.add_argument("--installation")
-    parser.add_argument("--key", default=os.path.expanduser("~/.waldo/relay/spike.pem"))
+    parser.add_argument("--key", default=os.path.expanduser("~/.config/waldo-join/relay/spike.pem"))
     parser.add_argument("--repo", default="mdagosta/waldo-join-runs")
     parser.add_argument("--url", help="the runs repo to clone; https://github.com/<repo>.git by default")
     parser.add_argument("--branch", default="main")
-    parser.add_argument("--state", default=os.path.expanduser("~/.waldo/relay/state"), help="the relay's clone and queue")
+    parser.add_argument("--state", default=str(waldo_join().home() / "relay" / "state"),
+                        help="the relay's clone and queue (in WALDO_JOIN_HOME, else ~/.waldo-join)")
     parser.add_argument("--interval", type=float, default=60, help="seconds between batch commits")
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--public-url", help="where contributors reach this relay; http://127.0.0.1:<port> by default")
@@ -1205,6 +1206,10 @@ def main():
     starting.add_argument("--to", default=".", help="the organizer's clone of the runs repo; the current directory by default")
     starting.add_argument("--waldo-repo", default=WALDO_REPO, help="stamp this repo's main head as the segment's waldo")
     args = parser.parse_args()
+    old = os.path.join(os.path.expanduser("~"), ".waldo", "relay", "state")  # the state before 2027
+    if args.state == parser.get_default("state") and not os.environ.get("WALDO_JOIN_HOME") and os.path.isdir(old) \
+            and not os.path.exists(args.state):
+        sys.exit(f"relay: its state has moved; move {old} to {args.state}, with the relay stopped, then start it again")
     os.makedirs(args.state, exist_ok=True)
     sys.stderr = Tee(sys.stderr, waldo_join().Log(Path(args.state) / "relay.log"))
     url = os.path.abspath(args.url) if args.url and os.path.exists(args.url) else args.url

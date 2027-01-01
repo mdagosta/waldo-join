@@ -28,6 +28,10 @@ loader.exec_module(waldo_join)
 class WaldoJoinTest(World):
     def setUp(self):
         super().setUp()
+        environment = unittest.mock.patch.dict(os.environ)  # each machine's home is its HOME's, not the user's WALDO_JOIN_HOME
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop("WALDO_JOIN_HOME", None)
         self.relay.now, self.relay.interval = time.time, 0.2
         stop = threading.Event()
         self.addCleanup(stop.set)
@@ -81,7 +85,7 @@ class WaldoJoinTest(World):
     def test_two_machines_enroll_get_ready_and_join_a_round(self):
         self.relay.announce("python", f"runs/{RUN}")
         machines = {identity: self.machine(identity) for identity in ("alice", "bob")}
-        keys = {identity: os.path.join(root, "home", ".waldo", "join", identity, "signing-key") for identity, (root, _) in machines.items()}
+        keys = {identity: os.path.join(root, "home", ".waldo-join", identity, "signing-key") for identity, (root, _) in machines.items()}
         self.until(lambda: all("send the organizer" in self.output(root) for root, _ in machines.values()), "both to ask to enroll")
         for root, _ in machines.values():
             self.assertIn("    key: ssh-ed25519 ", self.output(root))
@@ -96,7 +100,7 @@ class WaldoJoinTest(World):
         for identity, (root, process) in machines.items():
             self.assertEqual(process.wait(timeout=120), 0, self.output(root))
             self.assertIn(f"runs/{SEGMENT} is finished, and the series has no segment after it; done", self.output(root))
-            with open(os.path.join(root, "home", ".waldo", "join", identity, "waldo-config.json")) as file:
+            with open(os.path.join(root, "home", ".waldo-join", identity, "waldo-config.json")) as file:
                 settings = json.load(file)
             self.assertEqual(settings["gpu.throttle"], "0.2500", "the thermostat's start: half the throttle")
             self.assertEqual(settings["training.checkpoint-minutes"], "15", "a save every 15 minutes, however slow the steps")
@@ -108,8 +112,9 @@ class WaldoJoinTest(World):
             output = self.output(root)
             self.assertIn(f"{SEGMENT} round 1/1 merged: 1 unit(s), 0 dropped; loss 2 -> 1.5 (-25.0%); yours u0 1.500", output)
             self.assertNotIn("\x1b", output)
-            with open(os.path.join(root, "home", ".waldo", "join", "logs", f"{identity}.log")) as file:
+            with open(os.path.join(root, "home", ".waldo-join", "logs", f"{identity}.log")) as file:
                 log = file.read()
+            self.assertFalse(os.path.exists(os.path.join(root, "home", ".waldo")), "nothing of waldo-join's in waldo's home")
             if "> say hi\n" in output:  # the closer holds the merged model; the other waits to fetch it
                 self.assertIn("> say hi\n" + " " * 19 + "waldo-python-2-r0000-merge-", output)
                 self.assertIn("answers\\x1b[2J", output, "a model's escape sequences are shown, not run")
@@ -138,7 +143,7 @@ class WaldoJoinTest(World):
             self.add_file(path, text)
         keys = {}
         for identity in ("alice", "bob"):
-            keys[identity] = os.path.join(self.tmp, "machines", identity, "home", ".waldo", "join", identity, "signing-key")
+            keys[identity] = os.path.join(self.tmp, "machines", identity, "home", ".waldo-join", identity, "signing-key")
             os.makedirs(os.path.dirname(keys[identity]))
             subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", keys[identity]], check=True)
         self.add_run(SEGMENT, keys, "  store: file:///var/tmp/waldo-join\n  units:\n    u0: [TheAlgorithms/Python]\n  replicas: 2\n  closers: 1\n")
@@ -387,7 +392,7 @@ class WaldoJoinTest(World):
             root, process = self.machine(identity, provider)
             self.assertEqual(process.wait(timeout=60), 1, self.output(root))
             self.assertIn("give --provider or WALDO_JOIN_PROVIDER", self.output(root))
-        example = os.path.join(self.tmp, "machines", "erin", "home", ".waldo", "join", "waldo", "src", "docs", "examples")
+        example = os.path.join(self.tmp, "machines", "erin", "home", ".waldo-join", "waldo", "src", "docs", "examples")
         os.makedirs(example)
         with open(os.path.join(example, "eu-gpai-provider.json"), "w") as file:
             file.write("{}\n")
@@ -755,6 +760,68 @@ class WaldoJoinTest(World):
                                   throttle="0.5", waldo=None, wait=0)
         with unittest.mock.patch("builtins.print"):
             return waldo_join.Joiner(args)
+
+    def test_waldo_join_keeps_its_files_in_a_home_of_its_own(self):
+        for named in (False, True):  # $HOME/.waldo-join, or WALDO_JOIN_HOME
+            with self.subTest(named=named):
+                home, elsewhere = os.path.join(self.tmp, f"home-{named}"), os.path.join(self.tmp, f"elsewhere-{named}")
+                os.makedirs(home)
+                environment = {"HOME": home, **({"WALDO_JOIN_HOME": elsewhere} if named else {})}
+                with unittest.mock.patch.dict(os.environ, environment), unittest.mock.patch("builtins.print"):
+                    args = argparse.Namespace(url=f"{self.url}runs/python", store=None, identity="erin", email="erin@waldo.invalid",
+                                              throttle="0.5", waldo=None, wait=0)
+                    erin = waldo_join.Joiner(args)
+                    waldo_join.screen.log.write("waldo-join", "a line")
+                where = elsewhere if named else os.path.join(home, ".waldo-join")
+                self.assertEqual((str(erin.home), str(erin.answers.path)), (os.path.join(where, "erin"), os.path.join(where, "waldo-join.json")))
+                self.assertTrue(os.path.exists(os.path.join(where, "logs", "erin.log")))
+                self.assertEqual(os.listdir(home), [] if named else [".waldo-join"], "nothing else in HOME, waldo's home included")
+
+    # A launch file or launchd passes WALDO_JOIN_HOME as written: ~ unexpanded, or relative, where git -C would misread it.
+    def test_the_home_is_absolute_however_its_named(self):
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(self.tmp)
+        for value, where in (("~/wj", os.path.join(self.tmp, "h", "wj")), ("rel", os.path.join(os.path.realpath(self.tmp), "rel"))):
+            with self.subTest(value=value), unittest.mock.patch.dict(os.environ, HOME=os.path.join(self.tmp, "h"), WALDO_JOIN_HOME=value):
+                self.assertEqual(str(waldo_join.home()), where)
+        with unittest.mock.patch.dict(os.environ, HOME=""):
+            self.assertTrue(waldo_join.home().is_absolute(), "not . for an empty HOME")
+        with unittest.mock.patch.dict(os.environ):
+            os.environ.pop("HOME")
+            self.assertEqual(str(waldo_join.home()), os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".waldo-join"), "the account's, with HOME unset")
+
+    # The home holds the baseline's runs, the relay's state and the other identities' homes beside each identity's own.
+    def test_an_identity_cant_be_named_for_the_homes_other_folders(self):
+        for name in ("baseline", "relay", "homes"):
+            args = argparse.Namespace(identity=name, email=None, throttle="0.5")
+            with self.subTest(name=name), unittest.mock.patch.object(sys.stdin, "isatty", return_value=False), \
+                    unittest.mock.patch("builtins.print"), unittest.mock.patch.dict(os.environ, HOME=os.path.join(self.tmp, "h")), \
+                    self.assertRaises(SystemExit):
+                waldo_join.Answers(args).ask()
+
+    # A waldo-join that updated itself into this version before its folders moved: not a new identity, with a new key the
+    # relay refuses, but a stop that says what to move.
+    # The relay's state or a baseline's runs may have made the new home first.
+    def test_it_stops_while_its_old_home_is_still_there(self):
+        args = argparse.Namespace(url=f"{self.url}runs/python", store=None, identity="erin", email="erin@waldo.invalid",
+                                  throttle="0.5", waldo=None, wait=0)
+        for first in (None, "relay/state", "baseline/finetune"):
+            with self.subTest(first=first):
+                home = os.path.join(self.tmp, f"h-{first}".replace("/", "-"))
+                os.makedirs(os.path.join(home, ".waldo", "join"))
+                with open(os.path.join(home, ".waldo", "join", "waldo-join.json"), "w") as file:
+                    file.write('{"identity": "erin"}\n')
+                if first:
+                    os.makedirs(os.path.join(home, ".waldo-join", first))
+                with unittest.mock.patch.dict(os.environ, HOME=home), unittest.mock.patch("builtins.print"), self.assertRaises(SystemExit) as stopped:
+                    waldo_join.Joiner(args)
+                self.assertIn(f"move {home}/.waldo/join to {home}/.waldo-join", str(stopped.exception))
+                self.assertFalse(os.path.exists(os.path.join(home, ".waldo-join", "waldo-join.json")), "no new identity")
+                self.assertFalse(os.path.exists(os.path.join(home, ".waldo-join", "erin")), "no new key")
+        elsewhere = os.path.join(self.tmp, "elsewhere")
+        with unittest.mock.patch.dict(os.environ, HOME=home, WALDO_JOIN_HOME=elsewhere), unittest.mock.patch("builtins.print"):
+            waldo_join.Joiner(args)  # a home named on purpose starts
 
     # waldo reads the tokenizer file a run file names beside it, so the forecast's copy of the run has it too.
     def test_the_preflight_forecast_has_the_files_beside_the_run_file(self):
@@ -1244,7 +1311,7 @@ class WaldoJoinTest(World):
         self.assertIn(f"waldo-join updated {first[:7]} -> {fixed[:7]} (fixed); restarting", self.output(root))
         self.assertIn(f"waldo-join {fixed[:7]} (fixed)\n", self.output(root), "the restarted process says what it runs")
         self.assertEqual(git(checkout, "rev-parse", "HEAD").stdout.strip(), fixed)
-        config = os.path.join(root, "home", ".waldo", "join", "alice", "waldo-config.json")
+        config = os.path.join(root, "home", ".waldo-join", "alice", "waldo-config.json")
         self.until(lambda: self.output(root).count("its log, for you") == 2, "the restarted process to set its throttle")
         with open(config) as file:
             self.assertEqual(json.load(file)["gpu.throttle"], "0.3000", "the level carried over, not reset to half the throttle")

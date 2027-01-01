@@ -13,6 +13,8 @@ once: a pass cut short goes on with the same command, and --rounds can grow late
 score scores any one model on both sets, into <dir>/scores/.
 """
 import argparse
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
@@ -25,8 +27,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 PROMPTS = os.path.join(HERE, "prompts")
 SETS = ("held-out", "hello-and-counting")
 NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")  # waldo's model names
-DIRECTORY = os.path.join(os.path.expanduser("~"), ".waldo", "baseline", "finetune")
-INDEX = os.path.join(os.path.expanduser("~"), ".waldo", "waldito", "index-local")
+WALDO_JOIN = os.path.join(HERE, "..", "..", "..", "waldo-join")
+INDEX = os.path.join(os.path.expanduser("~"), ".waldo", "waldito", "index-local")  # waldito's, in waldo's home
 SCORES = "scores"  # score's directory beside the bases'
 
 
@@ -128,6 +130,14 @@ def score_model(model, directory):
     score(model, home)
 
 
+# waldo-join's home, as waldo-join finds it (WALDO_JOIN_HOME, else ~/.waldo-join), not waldo's ~/.waldo.
+def join_home():
+    loader = importlib.machinery.SourceFileLoader("waldo_join", WALDO_JOIN)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("waldo_join", loader))
+    loader.exec_module(module)
+    return str(module.home())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -138,11 +148,12 @@ def main():
     scoring = commands.add_parser("score")
     scoring.add_argument("model")
     tabling = commands.add_parser("table")
+    home = join_home()
     for command in (training, scoring, tabling):
-        command.add_argument("--dir", default=DIRECTORY)
+        command.add_argument("--dir", default=os.path.join(home, "baseline", "finetune"))
     args = parser.parse_args()
     # waldo trains with the first python3 on PATH, and `uv run` puts its own first: waldo-join's, with MLX, goes ahead, as it does there.
-    mlx = os.path.join(os.path.expanduser("~"), ".waldo", "join", "python", "bin")
+    mlx = os.path.join(home, "python", "bin")
     if os.path.exists(os.path.join(mlx, "python3")):
         os.environ["PATH"] = mlx + os.pathsep + os.environ.get("PATH", "")
     if args.command == "train":

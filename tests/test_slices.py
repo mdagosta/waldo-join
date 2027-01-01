@@ -61,11 +61,11 @@ class SlicesTest(unittest.TestCase):
             file.write(f"#!/bin/sh\nexec {sys.executable} {self.paths['waldo.py']} \"$@\"\n")
         os.chmod(waldo, 0o755)
         # waldo-join's MLX python in its home, and a venv's python3 ahead of it on PATH, as `uv run` puts it.
-        mlx, venv = os.path.join(self.tmp, ".waldo", "join", "python", "bin"), os.path.join(self.tmp, "venv", "bin")
+        mlx, venv = os.path.join(self.tmp, ".waldo-join", "python", "bin"), os.path.join(self.tmp, "venv", "bin")
         for directory in (mlx, venv):
             os.makedirs(directory)
             os.symlink(sys.executable, os.path.join(directory, "python3"))
-        self.env = {**os.environ, "WALDO": waldo, "FAKE_LOG": os.path.join(self.tmp, "calls.log"), "HOME": self.tmp, "FAKE_MLX": mlx,
+        self.env = {**{name: value for name, value in os.environ.items() if name != "WALDO_JOIN_HOME"}, "WALDO": waldo, "FAKE_LOG": os.path.join(self.tmp, "calls.log"), "HOME": self.tmp, "FAKE_MLX": mlx,
                     "PATH": venv + os.pathsep + os.environ["PATH"]}
         self.dir = os.path.join(self.tmp, "slices")
 
@@ -181,6 +181,16 @@ class SlicesTest(unittest.TestCase):
         table = self.slices("table", self.dir).stdout
         self.assertIn("| language | 4 | mean |", table)
         self.assertIn("| mixed | 1 | unit |", table)
+
+    # waldo-join's MLX python is in its home, wherever WALDO_JOIN_HOME puts it.
+    def test_units_train_with_the_mlx_python_in_waldo_join_home_wherever_it_is(self):
+        elsewhere = os.path.join(self.tmp, "elsewhere")
+        os.makedirs(elsewhere)
+        os.rename(os.path.join(self.tmp, ".waldo-join", "python"), os.path.join(elsewhere, "python"))
+        self.env.update(WALDO_JOIN_HOME=elsewhere, FAKE_MLX=os.path.join(elsewhere, "python", "bin"))
+        self.composed()
+        self.slices("train", self.dir, "--pool", "language")
+        self.assertEqual(len(self.calls()), 12)
 
     # Drift: one of the segment's units again at shorter budgets, by the segment's own seeds, beside the unit itself at its
     # full budget; train and score as the pools do, and the table goes by steps.

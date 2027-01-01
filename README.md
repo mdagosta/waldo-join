@@ -18,12 +18,12 @@ On an Apple Silicon Mac:
 
 ```
 brew install go uv macmon
-git clone https://github.com/mdagosta/waldo-join.git ~/.waldo/join/waldo-join
-~/.waldo/join/waldo-join/waldo-join https://mdagosta.com/waldo/runs/<series>
+git clone https://github.com/mdagosta/waldo-join.git ~/.waldo-join/waldo-join
+~/.waldo-join/waldo-join/waldo-join https://mdagosta.com/waldo/runs/<series>
 ```
 
 Leave that clone as it is: it updates itself, and only a clean `main` can. To run it by name, link
-it onto your PATH, for example `ln -s ~/.waldo/join/waldo-join/waldo-join ~/bin/`.
+it onto your PATH, for example `ln -s ~/.waldo-join/waldo-join/waldo-join ~/bin/`.
 
 It needs Python 3.9 or later; macOS's own `/usr/bin/python3` will do. The first time it asks for
 your name in runs, an email for sign-offs and a GPU throttle. Then it signs up for the series, or,
@@ -33,13 +33,20 @@ the organizer's, named by each segment; until one does, waldo's example. It buil
 through the relay for its own process only, and updates itself from this repository's main between
 passes. On AC power it keeps the Mac awake for as long as it runs (`caffeinate -s`), so no
 `caffeinate` in front of it. On battery it pauses: training, closing, prompts and the next
-segment's forecast wait, and the status line says `on battery`, until it's plugged in again. Its log, `~/.waldo/join/logs/<identity>.log`, holds every line with a time and a source, for
+segment's forecast wait, and the status line says `on battery`, until it's plugged in again. Its log, `~/.waldo-join/logs/<identity>.log`, holds every line with a time and a source, for
 you or an agent to follow. `WALDO=<path>` runs your own waldo build instead.
+
+Everything it writes goes in its home, `~/.waldo-join`, or wherever `WALDO_JOIN_HOME` names; only
+waldo's shard cache, shared by the account's identities, stays in waldo's `~/.waldo/lookaside`.
+Set `WALDO_JOIN_HOME` on one waldo-join's command line, never for the whole account: a second
+identity on the same account runs with a `HOME` of its own, and its home follows that `HOME` only
+while `WALDO_JOIN_HOME` is unset. A waldo-join that finds the old home, `~/.waldo/join`, and no
+new one stops and says to move it.
 
 ## Run the relay
 
 ```
-./relay.py --app-id <id> --installation <number>    # key in ~/.waldo/relay/spike.pem; serves 127.0.0.1:8787
+./relay.py --app-id <id> --installation <number>    # key in ~/.config/waldo-join/relay/spike.pem; serves 127.0.0.1:8787
 ./relay.py --url /path/to/runs.git                  # no App: commits by pushing, as the tests do
 ./relay.py announce <series> runs/<run>             # organizer: a series' next segment, then finish <series> ends the one before
 ./relay.py next <series> --from <merge record>      # organizer: writes the next segment from a merge, for review
@@ -52,7 +59,7 @@ make test                                           # races, batches and rebases
 
 [docs/relay-key.md](docs/relay-key.md) gives the steps to rotate the App's key.
 
-Everything the relay prints goes to `<state>/relay.log` too (`~/.waldo/relay/state/relay.log`), each
+Everything the relay prints goes to `<state>/relay.log` too (`~/.waldo-join/relay/state/relay.log`), each
 line with a time, rotated at 10 MB.
 
 `relay.py next` writes `runs/<run>/run.yaml`, the last segment's renamed with `base:` from a merge
@@ -178,7 +185,7 @@ repo>/series/code.yaml` pins a plan's rungs to their files before it's signed.
 
 `waldo-join` reaches the relay through `git-remote-relay`, beside it
 ([ADR 0002](docs/adr/0002-reach-the-relay-through-a-git-remote-helper.md)). The relay keeps its
-clone, queue and packages in `~/.waldo/relay/state` and commits at most once a minute
+clone, queue and packages in `~/.waldo-join/relay/state` and commits at most once a minute
 (`--interval`). `GET /runs/<series>` says where a series' records and packages go and which segment
 is current; `/packages/<sha256>` serves packages to anyone and takes them, signed, from a segment's
 identities ([ADR 0003](docs/adr/0003-join-a-run-with-one-command.md)). `spike/run.yaml` is the

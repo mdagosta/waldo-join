@@ -4,6 +4,8 @@
 PYTHON = uv run --no-project --with pyyaml==6.0.2 python
 INDEX ?= ../waldo-index
 PLAN ?= series/code.yaml
+# waldo-join's home, beside waldo's ~/.waldo, not in it: the baseline's runs go in it, as waldo-join's own files do.
+WALDO_JOIN_HOME := $(or $(WALDO_JOIN_HOME),$(HOME)/.waldo-join)
 
 # The relay needs PyYAML; the helper and the tests are standard library only.
 test:
@@ -46,7 +48,7 @@ ledger:
 	$(PYTHON) tools/ledger.py $(RUNS) $(ARGS)
 
 # Score a merge on code-2 round 0's held-out records (docs/experiments/mixed-units.md), as join's closers score: copy it into
-# the baseline's home first, and name that home: WALDO_CONFIG=~/.waldo/baseline/waldo-config.json make yardstick MODEL=<merge>
+# the baseline's home first, and name that home: WALDO_CONFIG=~/.waldo-join/baseline/waldo-config.json make yardstick MODEL=<merge>
 # RECORD=<runs clone> also writes its score file there (docs/results.md); RUN= and ROUND= for a model that isn't a run's merge,
 # EXPERIMENT= for a hand model, on no run.
 yardstick:
@@ -60,13 +62,13 @@ idle:
 # Many slices (docs/experiments/many-slices.md): two pools of 12 units from code-4's final merge, merged in subsets of 4, 8 and 12.
 # `make slices` deals the pools from code/permissive's manifest (done in the container; the dealing is committed).
 # On the Mac, with WALDO the --waldo build and WALDO_CONFIG the baseline's home, in order:
-#   make slices-composes SWEEP=~/.waldo/baseline/sweep/<any of the sweep's composes>  (names the base and code-5's units)
+#   make slices-composes SWEEP=~/.waldo-join/baseline/sweep/<any of the sweep's composes>  (names the base and code-5's units)
 #   make slices-train POOL=language   (12 units, ~10 h; POOL=mixed for its 6 new ones; no POOL for both)
 #   make slices-merge                 (each subset whose units are trained: the plain mean and the outer step)
 #   make slices-score                 (the yardstick on each merge and each unit)
 #   make slices-table
 # Each skips what's done (SLICES/done), so a pass cut short goes on with the same command.
-SLICES ?= $(HOME)/.waldo/baseline/slices
+SLICES ?= $(WALDO_JOIN_HOME)/baseline/slices
 slices:
 	$(PYTHON) tools/slices.py pools $(INDEX)/code/permissive/permissive.yaml series/code/base-20m/run.yaml --tokens $(TOKENS) > data/many-slices/pools.json
 
@@ -87,8 +89,8 @@ slices-table:
 
 # Drift or the restart (docs/experiments/outer-step-experiment.md, under "Its result"): one of code-5's round-0 units trained again
 # from the same base by its own seeds at 32, 85 and 170 steps, scored beside itself at 341; ~45 minutes, one GPU. On the
-# Mac, as for the slices: make drift SWEEP=~/.waldo/baseline/sweep/<any of the sweep's composes> [UNIT=mix-1]
-DRIFT ?= $(HOME)/.waldo/baseline/drift
+# Mac, as for the slices: make drift SWEEP=~/.waldo-join/baseline/sweep/<any of the sweep's composes> [UNIT=mix-1]
+DRIFT ?= $(WALDO_JOIN_HOME)/baseline/drift
 drift:
 	$(PYTHON) tools/slices.py drift series/code/base-20m/run.yaml $(SWEEP) $(DRIFT) --unit $(or $(UNIT),mix-1)
 	$(PYTHON) tools/slices.py train $(DRIFT)
@@ -101,8 +103,8 @@ drift:
 # FINETUNE_INDEX names the index holding the data sets, if not waldito's local one. make finetune-table: every base's
 # rounds. make finetune-score MODEL=<model>: one model on both sets, in FINETUNE/scores. make finetune-data: the
 # TypeScript, Go and Rust sets again, each program v2 added run, and their manifest-backed directories, in FINETUNE_DATA.
-FINETUNE ?= $(HOME)/.waldo/baseline/finetune
-FINETUNE_DATA ?= $(HOME)/.waldo/baseline/finetune-data
+FINETUNE ?= $(WALDO_JOIN_HOME)/baseline/finetune
+FINETUNE_DATA ?= $(WALDO_JOIN_HOME)/baseline/finetune-data
 ROUNDS ?= 9
 finetune:
 	$(PYTHON) series/code/finetune/finetune.py train $(BASE) --rounds $(ROUNDS) --dir $(FINETUNE) $(if $(FINETUNE_INDEX),--index $(FINETUNE_INDEX))
@@ -123,7 +125,7 @@ finetune-data:
 
 # The Mac's read-only checks, tools/look.sh (plans.md, "look"): each tab's last two lines and the relay log's; sleep and wake
 # since a time today (make sleeps SINCE=09:00); a file's headings (make heads FILE=plans.md). du alone writes: its
-# reading, appended to ~/.waldo/join/code-1-du.txt under the time and what's happening (make du NOTE="after the roll").
+# reading, appended to code-1-du.txt in WALDO_JOIN_HOME under the time and what's happening (make du NOTE="after the roll").
 # The variables reach it as text, never as shell or make: taken unexpanded, and read from the environment.
 override SINCE := $(value SINCE)
 override NOTE := $(value NOTE)

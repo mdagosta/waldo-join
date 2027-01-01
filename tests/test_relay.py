@@ -451,5 +451,39 @@ class RelayTest(World):
         self.assertGreaterEqual(time.monotonic() - began, 0.5, "the second, right after a commit, waited out the rest")
 
 
+
+# The relay's clone, queue and log are in waldo-join's home: WALDO_JOIN_HOME, else ~/.waldo-join.
+class StateTest(unittest.TestCase):
+    def test_the_relays_state_is_in_waldo_join_home(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for named in (False, True):
+                with self.subTest(named=named):
+                    home = os.path.join(tmp, f"home-{named}")
+                    os.makedirs(home)
+                    environment = {name: value for name, value in os.environ.items() if name != "WALDO_JOIN_HOME"}
+                    environment.update(HOME=home, **({"WALDO_JOIN_HOME": "elsewhere"} if named else {}))
+                    subprocess.run([sys.executable, os.path.join(ROOT, "relay.py"), "--url", os.path.join(tmp, "nothing"), "finish", "python"],
+                                   env=environment, cwd=tmp, capture_output=True, timeout=60)
+                    where = os.path.join(tmp, "elsewhere") if named else os.path.join(home, ".waldo-join")
+                    self.assertTrue(os.path.exists(os.path.join(where, "relay", "state", "relay.log")))
+                    self.assertEqual(os.listdir(home), [] if named else [".waldo-join"])
+
+    # Restarted on this code before its state moved, it would start from an empty queue and clone, with no series.
+    def test_the_relay_stops_while_its_old_state_is_still_there(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = os.path.join(tmp, "home")
+            os.makedirs(os.path.join(home, ".waldo", "relay", "state"))
+            environment = {name: value for name, value in os.environ.items() if name != "WALDO_JOIN_HOME"}
+            environment["HOME"] = home
+            relay_py = [sys.executable, os.path.join(ROOT, "relay.py"), "--url", os.path.join(tmp, "nothing")]
+            done = subprocess.run([*relay_py, "finish", "python"], env=environment, cwd=tmp, capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(done.returncode, 0)
+            self.assertIn(f"move {home}/.waldo/relay/state to {home}/.waldo-join/relay/state", done.stderr)
+            self.assertEqual(os.listdir(home), [".waldo"], "no new state")
+            named = os.path.join(tmp, "named")
+            subprocess.run([*relay_py, "--state", named, "finish", "python"], env=environment, cwd=tmp, capture_output=True, timeout=60)
+            self.assertTrue(os.path.exists(os.path.join(named, "relay.log")), "a state named on purpose starts")
+
+
 if __name__ == "__main__":
     unittest.main()

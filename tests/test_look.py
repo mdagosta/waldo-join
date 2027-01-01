@@ -24,9 +24,9 @@ class LookTest(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp)
         self.home, self.bin = os.path.join(self.tmp, "home"), os.path.join(self.tmp, "bin")
-        os.makedirs(os.path.join(self.home, ".waldo", "relay", "state"))
+        os.makedirs(os.path.join(self.home, ".waldo-join", "relay", "state"))
         os.makedirs(self.bin)
-        with open(os.path.join(self.home, ".waldo", "relay", "state", "relay.log"), "w") as file:
+        with open(os.path.join(self.home, ".waldo-join", "relay", "state", "relay.log"), "w") as file:
             file.write("".join(f"relay line {number}\n" for number in range(1, 9)))
         # As this Mac's pmset -g log has them (2026-12-17 and -18), moved to today: the event padded with spaces, then a tab.
         today, yesterday = time.strftime("%Y-%m-%d"), time.strftime("%Y-%m-%d", time.localtime(time.time() - 86400))
@@ -60,8 +60,8 @@ class LookTest(unittest.TestCase):
               esac
             done
             exit $status""")
-        self.record = os.path.join(self.home, ".waldo", "join", "code-1-du.txt")
-        os.makedirs(os.path.dirname(self.record))
+        self.record = os.path.join(self.home, ".waldo-join", "code-1-du.txt")
+        os.makedirs(os.path.dirname(self.record), exist_ok=True)
         with open(self.record, "w") as file:
             file.write("2026-12-18 12:55 after the roll to coding-2\n5901840\t/x\n")
 
@@ -83,8 +83,9 @@ class LookTest(unittest.TestCase):
             file.write("#!/bin/bash\n" + "\n".join(line[12:] if line.startswith(" " * 12) else line for line in body.splitlines()) + "\n")
         os.chmod(path, 0o755)
 
-    def env(self):
-        return dict(os.environ, HOME=self.home, PATH=self.bin + os.pathsep + os.environ["PATH"])
+    def env(self, **more):
+        mine = {name: value for name, value in os.environ.items() if name != "WALDO_JOIN_HOME"}  # not the user's own
+        return dict(mine, HOME=self.home, PATH=self.bin + os.pathsep + os.environ["PATH"], **more)
 
     def look(self, *args):
         return subprocess.run([LOOK, *args], capture_output=True, text=True, env=self.env(), cwd=self.tmp)
@@ -100,11 +101,11 @@ class LookTest(unittest.TestCase):
             return file.read()
 
     def du_paths(self):
-        join, paths = os.path.join(self.home, ".waldo", "join"), []
+        join, paths = os.path.join(self.home, ".waldo-join"), []
         for name in ("alice", "bob", "carol"):
-            home = os.path.join(join, name) if name == "alice" else os.path.join(join, "homes", name, ".waldo", "join", name)
+            home = os.path.join(join, name) if name == "alice" else os.path.join(join, "homes", name, ".waldo-join", name)
             paths += [os.path.join(home, "models"), os.path.join(home, "work")]
-        return paths + ["/var/tmp/waldo-join", os.path.join(self.home, ".waldo", "relay", "state", "packages"), os.path.join(self.home, ".waldo", "lookaside")]
+        return paths + ["/var/tmp/waldo-join", os.path.join(self.home, ".waldo-join", "relay", "state", "packages"), os.path.join(self.home, ".waldo", "lookaside")]
 
     # It's allowed by its path in Claude Code's settings, so it runs as itself, not as bash's argument.
     def test_it_runs_as_itself(self):
@@ -122,14 +123,14 @@ class LookTest(unittest.TestCase):
     def test_tabs_goes_on_past_whatever_it_cant_show(self):
         terminals = [dict(terminal, where="waldo-join mac / bobby") if terminal["address"] == "t2h" else terminal for terminal in TERMINALS]
         self.hc(terminals + [{"address": "t2x", "where": "waldo-join mac / carol"}], dict(SCREENS, t2g="\n\n  \n"))
-        os.remove(os.path.join(self.home, ".waldo", "relay", "state", "relay.log"))
+        os.remove(os.path.join(self.home, ".waldo-join", "relay", "state", "relay.log"))
         done = self.look("tabs")
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertEqual(done.stdout, "alice\n  (nothing on screen)\n"
                                       "bob\n  (no tab named bob in a waldo-join space)\n"
                                       "carol (waldo-join mac)\n  ! 10:03 warning  on battery power: training paused\n"
                                       "carol (waldo-join mac)\n  (nothing on screen)\n"
-                                      f"relay\n  (no relay log at {self.home}/.waldo/relay/state/relay.log)\n")
+                                      f"relay\n  (no relay log at {self.home}/.waldo-join/relay/state/relay.log)\n")
 
     # Two waldo-join spaces with an alice tab: both shown, each named by its space, not whichever hc lists first.
     def test_tabs_shows_every_tab_of_a_name(self):
@@ -162,10 +163,30 @@ class LookTest(unittest.TestCase):
         self.assertEqual(self.recorded(), "2026-12-18 12:55 after the roll to coding-2\n5901840\t/x\n" + done.stdout)
         self.assertEqual([entry for entry in self.tree() if entry[2] != "code-1-du.txt"], before, "nothing else written")
 
+    def test_du_reads_and_records_in_waldo_join_home_wherever_it_is(self):
+        elsewhere = os.path.join(self.tmp, "elsewhere")
+        os.makedirs(elsewhere)  # as waldo-join made it
+        done = subprocess.run([LOOK, "du"], capture_output=True, text=True, env=self.env(WALDO_JOIN_HOME=elsewhere), cwd=self.tmp)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn(f"{elsewhere}/alice/models", done.stdout)
+        self.assertIn(f"{elsewhere}/relay/state/packages", done.stdout)
+        self.assertIn(f"{self.home}/.waldo/lookaside", done.stdout, "waldo's cache stays in waldo's home")
+        with open(os.path.join(elsewhere, "code-1-du.txt")) as file:
+            self.assertEqual(file.read(), done.stdout)
+
+    def test_tabs_reads_the_relays_log_in_waldo_join_home_wherever_it_is(self):
+        elsewhere = os.path.join(self.tmp, "elsewhere")
+        os.makedirs(os.path.join(elsewhere, "relay", "state"))
+        with open(os.path.join(elsewhere, "relay", "state", "relay.log"), "w") as file:
+            file.write("elsewhere's line\n")
+        done = subprocess.run([LOOK, "tabs"], capture_output=True, text=True, env=self.env(WALDO_JOIN_HOME=elsewhere), cwd=self.tmp)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertTrue(done.stdout.endswith("relay\n  elsewhere's line\n"), done.stdout)
+
     # A path du can't read says so in the record, in its place, and the others are still read.
     def test_du_records_a_path_it_cant_read(self):
-        os.makedirs(os.path.join(self.home, ".waldo", "relay", "state", "packages"))
-        os.rename(os.path.join(self.home, ".waldo", "relay"), os.path.join(self.home, ".waldo", "relay-missing"))
+        os.makedirs(os.path.join(self.home, ".waldo-join", "relay", "state", "packages"))
+        os.rename(os.path.join(self.home, ".waldo-join", "relay"), os.path.join(self.home, ".waldo-join", "relay-missing"))
         self.stub("du", """
             shift
             for path in "$@"; do
@@ -176,7 +197,7 @@ class LookTest(unittest.TestCase):
             done
             exit 1""")
         done = self.look("du")
-        packages = os.path.join(self.home, ".waldo", "relay", "state", "packages")
+        packages = os.path.join(self.home, ".waldo-join", "relay", "state", "packages")
         self.assertIn(f"du: {packages}: No such file or directory\n", self.recorded())
         self.assertEqual(len(done.stdout.splitlines()), 1 + 9, done.stdout)
 

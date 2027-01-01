@@ -31,7 +31,7 @@ EMAIL = re.compile(r"[A-Za-z0-9!#$%&'*+/=?^_`{|}~.-]+@[A-Za-z0-9.-]+")
 RECORD = re.compile(r"runs/([a-z0-9][a-z0-9._-]{0,63})/rounds/round-([0-9]{4})/(claims|submissions|merges)/([A-Za-z0-9._-]+)\.yaml")
 RECORD_KINDS = {"claims": "waldo-join-claim", "submissions": "waldo-join-submission", "merges": "waldo-join-merge"}
 IDENTITY = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
-RESERVED = {"logs", "python", "waldo", "waldo-join"}
+RESERVED = {"baseline", "homes", "logs", "python", "relay", "waldo", "waldo-join"}  # the home's other folders
 FILE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 ENDED = "ended.yaml"  # beside a run file, as join reads it: the run has ended
 SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -153,8 +153,13 @@ screen = Screen()
 say = screen.say
 
 
+# waldo-join's own, beside waldo's ~/.waldo, not in it: WALDO_JOIN_HOME, else ~/.waldo-join, by HOME, which an identity run
+# with a HOME of its own (bob, carol) has waldo, git and uv read too. So WALDO_JOIN_HOME is one process's, never the
+# account's: exported for all, it would put every identity in one home. Made absolute, as a launch file may pass ~ or a
+# relative path as written, which git -C would read from elsewhere.
 def home():
-    return Path(os.environ.get("HOME", "~")).expanduser() / ".waldo" / "join"
+    named = os.environ.get("WALDO_JOIN_HOME")
+    return (Path(named) if named else Path(os.environ.get("HOME") or "~") / ".waldo-join").expanduser().absolute()
 
 
 def get(url, timeout=60):
@@ -1103,7 +1108,7 @@ class Unreachable(Exception):
     pass
 
 
-# waldo-join's own waldo: commits on openwaldo/waldo main, each built once in ~/.waldo/join/waldo.
+# waldo-join's own waldo: commits on openwaldo/waldo main, each built once in ~/.waldo-join/waldo.
 class Builds:
     def __init__(self, root):
         self.root, self.source = root, root / "src"
@@ -1174,6 +1179,10 @@ class Builds:
 class Joiner:
     def __init__(self, args):
         self.args = args
+        # The home before 2027. The relay's state or a baseline's runs may have made the new one, but not its answers.
+        old = Path(os.environ.get("HOME") or "~").expanduser().absolute() / ".waldo" / "join"
+        if not os.environ.get("WALDO_JOIN_HOME") and not (home() / "waldo-join.json").exists() and (old / "waldo-join.json").exists():
+            sys.exit(f"waldo-join: its home has moved; move {old} to {home()}, with every waldo-join stopped, then start it again")
         self.answers = Answers(args)
         self.identity, self.email, self.budget = self.answers.ask()
         self.restarted = "WALDO_JOIN_LEVEL" in os.environ

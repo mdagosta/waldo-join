@@ -95,7 +95,7 @@ def main():
     sending.add_argument("--round", type=int, default=1)
     sending.add_argument("--unit", default="u00")
     sending.add_argument("--identity", default="alice")
-    sending.add_argument("--key", default="~/.waldo/relay/alice")
+    sending.add_argument("--key", default="~/.config/waldo-join/relay/alice")
     sending.add_argument("--tamper", action="store_true", help="change the record after signing it")
     checking = commands.add_parser("check", help="verify every record in a clone of the runs repo")
     checking.add_argument("clone")

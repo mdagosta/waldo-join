@@ -15,13 +15,13 @@ On the Mac, with `WALDO` the `--waldo` build and `WALDO_CONFIG` the baseline's h
 
 Each round trains `compose.yaml` (two epochs) from the last round's model, round 1 from the base, as
 `ft-<base>-r<nn>`; then `score.py` asks the model both prompt sets and scores the answers. Answers, rows and tallies
-stay beside each round's compose in `~/.waldo/baseline/finetune/<base>/`. Nine rounds by default (`ROUNDS=`), the total
+stay beside each round's compose in `~/.waldo-join/baseline/finetune/<base>/` (`WALDO_JOIN_HOME`, if set, for `~/.waldo-join`). Nine rounds by default (`ROUNDS=`), the total
 coding-sft-1 to 3 trained; a pass cut short goes on with the same command, and more rounds can follow later. A round
 whose training was cut short is finished with `$WALDO model continue <model>`, then the same command: it's never
 trained twice. A better base should level off sooner: the rounds it takes are part of the measure.
 
 `make finetune-score MODEL=<model>` scores any one model on both sets, a relay merge say, into
-`~/.waldo/baseline/finetune/scores/`.
+`~/.waldo-join/baseline/finetune/scores/`.
 
 ## The data
 

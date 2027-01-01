@@ -430,5 +430,25 @@ class FinetuneTest(unittest.TestCase):
                 self.assertEqual(json.load(file)["passed"], 1)
         self.assertEqual(printed.call_args_list[0].args[0], "some-merge held-out: 1/1")
 
+    # Its rounds and waldo-join's MLX python are in waldo-join's home: WALDO_JOIN_HOME, else ~/.waldo-join.
+    def test_it_keeps_its_rounds_in_waldo_join_home_and_trains_with_its_python(self):
+        for named in (False, True):
+            with self.subTest(named=named):
+                home = os.path.join(self.tmp, f"home-{named}")
+                where = os.path.join(self.tmp, f"elsewhere-{named}") if named else os.path.join(home, ".waldo-join")
+                os.makedirs(os.path.join(where, "baseline", "finetune", "b"))
+                open(os.path.join(where, "baseline", "finetune", "b", "ft-b-r01.yaml"), "w").close()
+                os.makedirs(os.path.join(where, "python", "bin"))
+                os.symlink(sys.executable, os.path.join(where, "python", "bin", "python3"))
+                environment = {"HOME": home, **({"WALDO_JOIN_HOME": where} if named else {})}
+                with unittest.mock.patch.dict(os.environ, environment), unittest.mock.patch.object(sys, "argv", ["finetune.py", "table"]), \
+                        unittest.mock.patch("builtins.print") as printed:
+                    if not named:
+                        os.environ.pop("WALDO_JOIN_HOME", None)
+                    finetune.main()
+                    path = os.environ["PATH"]
+                self.assertIn("b  ", [call.args[0] for call in printed.call_args_list])
+                self.assertTrue(path.startswith(os.path.join(where, "python", "bin") + os.pathsep), path)
+
 if __name__ == "__main__":
     unittest.main()

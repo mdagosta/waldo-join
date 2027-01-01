@@ -1,9 +1,10 @@
 # Rotating the relay's GitHub App key
 
 The relay commits records to the runs repo as the `waldo-join` GitHub App, signing in with the
-App's private key (`relay.py --key`, `~/.waldo/relay/spike.pem` by default). Whoever holds that key
-can write every repository the App is installed on, as the App (the relay asks only for the runs
-repo's), so it lives only on the machine that runs the relay, with a backup in 1Password. Rotate it before the relay goes public, and whenever it may have leaked.
+App's private key (`relay.py --key`, `~/.config/waldo-join/relay/spike.pem` by default, apart from
+the models and logs in waldo-join's home). Whoever holds that key can write every repository the
+App is installed on, as the App (the relay asks only for the runs repo's), so it lives only on the
+machine that runs the relay, with a backup in 1Password. Rotate it before the relay goes public, and whenever it may have leaked.
 
 GitHub lets an App have several keys at once, so the relay keeps running while you swap them.
 
@@ -12,10 +13,11 @@ GitHub lets an App have several keys at once, so the relay keeps running while y
    `waldo-join.<date>.private-key.pem`. The same page shows the App ID, which `--app-id` takes.
 2. **Back it up.** Add the `.pem` to 1Password as a document, named for the App and the date.
 3. **Put it where the relay reads it**, readable only by the relay's user, with the old one kept
-   beside it until the new one works (or `--key` names wherever yours is):
+   beside it until the new one works (or `--key` names wherever yours is). The first time, make
+   its folder with `mkdir -p -m 700 ~/.config/waldo-join/relay` and skip the `mv`:
    ```
-   mv ~/.waldo/relay/spike.pem ~/.waldo/relay/spike.pem.old
-   install -m 600 ~/Downloads/waldo-join.<date>.private-key.pem ~/.waldo/relay/spike.pem
+   mv ~/.config/waldo-join/relay/spike.pem ~/.config/waldo-join/relay/spike.pem.old
+   install -m 600 ~/Downloads/waldo-join.<date>.private-key.pem ~/.config/waldo-join/relay/spike.pem
    ```
    Then delete the download.
 4. **Restart the relay** with the same command line as before: its `--app-id`, `--installation`

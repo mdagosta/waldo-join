@@ -26,6 +26,8 @@ units are trained; score runs the yardstick on each merge and each unit; table s
 import argparse
 import copy
 import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
@@ -38,6 +40,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import rung0  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WALDO_JOIN = os.path.join(ROOT, "waldo-join")
 SLICES = 3  # each language's
 SIZES = ("4", "8", "12")
 OUTER = {"method": "diloco-nesterov-f32-v1", "momentum": 0, "learning_rate": 1.33}
@@ -269,6 +272,14 @@ def table(directory):
         print(f"| {pool} | {size} | {method} | {figures} | {len(scored)} of {len(scores)} |")
 
 
+# waldo-join's home, as waldo-join finds it (WALDO_JOIN_HOME, else ~/.waldo-join), not waldo's ~/.waldo.
+def join_home():
+    loader = importlib.machinery.SourceFileLoader("waldo_join", WALDO_JOIN)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("waldo_join", loader))
+    loader.exec_module(module)
+    return str(module.home())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -294,7 +305,7 @@ def main():
     drifting.add_argument("--steps", type=int, nargs="+", default=[32, 85, 170])
     args = parser.parse_args()
     # waldo trains with the first python3 on PATH, and `uv run` puts its own first: waldo-join's, with MLX, goes ahead, as it does there.
-    mlx = os.path.join(os.path.expanduser("~"), ".waldo", "join", "python", "bin")
+    mlx = os.path.join(join_home(), "python", "bin")
     if os.path.exists(os.path.join(mlx, "python3")):
         os.environ["PATH"] = mlx + os.pathsep + os.environ.get("PATH", "")
     if args.command == "pools":

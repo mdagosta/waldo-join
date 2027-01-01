@@ -23,9 +23,9 @@ def records(directory):
 
 
 class Join:
-    def __init__(self, repo, run, identity, email):
+    def __init__(self, home, repo, run, identity, email):
         self.identity, self.email = identity, email
-        self.home = Path(os.environ["HOME"]) / ".waldo" / "join" / identity
+        self.home = home
         self.clone = self.home / Path(repo.rstrip("/")).name.removesuffix(".git")
         if not (self.clone / ".git").exists():
             subprocess.run(["git", "clone", "-q", repo, str(self.clone)], check=True)
@@ -142,11 +142,13 @@ def main(args):
     elif args[:2] == ["model", "join"]:
         repo, run = args[2], args[3]
         option = lambda flag: args[args.index(flag) + 1]
-        config = Path(os.environ["HOME"]) / ".waldo" / "join" / option("--identity") / "waldo-config.json"
-        if os.environ.get("WALDO_CONFIG") != str(config):  # join's workers read gpu.throttle live from join's own config
-            print(f"fake waldo: join runs with WALDO_CONFIG={os.environ.get('WALDO_CONFIG')}, not {config}", file=sys.stderr)
+        # join works beside the config it's handed, the one thing waldo-join tells it of its home, and its workers read
+        # gpu.throttle live from it: the identity's own.
+        config = Path(os.environ.get("WALDO_CONFIG", "/nonexistent"))
+        if (config.name, config.parent.name) != ("waldo-config.json", option("--identity")) or not config.is_absolute():
+            print(f"fake waldo: join runs with WALDO_CONFIG={config}, not its identity's", file=sys.stderr)
             return 1
-        return Join(repo, run, option("--identity"), option("--email")).step()
+        return Join(config.parent, repo, run, option("--identity"), option("--email")).step()
     else:
         print(f"fake waldo: {' '.join(args)}?", file=sys.stderr)
         return 2

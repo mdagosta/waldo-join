@@ -3,7 +3,8 @@
 # repos in those languages, a unit per language. Units and file filter are written by `make rung0`
 # in waldo-join from code/permissive's manifest; edit the rest here.
 # The sync baseline (plans/merge-keeps-a-quarter.md, a): train.yaml at batch 128 for 512 steps, as the Mac ran it
-# from ~/.waldo/baseline/train-sync.yaml (2026-12-09), rebuilt here from its note; diff the two before rerunning.
+# from ~/.waldo/baseline/train-sync.yaml (2026-12-09; in ~/.waldo-join/baseline/ from 2027-01), rebuilt here from its
+# note; diff the two before rerunning.
 kind: waldo-model-compose
 schema: 1
 interaction:

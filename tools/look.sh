@@ -1,9 +1,11 @@
 #!/bin/bash
 # The Mac's read-only checks on alice, bob, carol and the relay, as one script to allow once (plans.md, "look").
-# Each subcommand reads and prints; only du writes, appending its reading to ~/.waldo/join/code-1-du.txt.
+# Each subcommand reads and prints; only du writes, appending its reading to code-1-du.txt in waldo-join's home
+# (WALDO_JOIN_HOME, else ~/.waldo-join).
 # Plain bash 3.2, as macOS has it, with hc and jq (macOS 15 has /usr/bin/jq). Allowed by its own path, so it runs as
 # tools/look.sh; the Makefile's targets are conveniences that still ask.
 set -euo pipefail
+join="${WALDO_JOIN_HOME:-$HOME/.waldo-join}"
 
 usage() {
     echo "usage: look.sh tabs | sleeps [HH:MM] | du [WHAT'S HAPPENING] | heads FILE" >&2
@@ -15,7 +17,7 @@ usage() {
 # by its space when there's more than one. Then the relay log's latest lines. Whatever it can't show, it says so and
 # goes on: a blank screen, a tab closed since hc listed it, no relay log.
 tabs() {
-    local listed name count address where log="$HOME/.waldo/relay/state/relay.log"
+    local listed name count address where log="$join/relay/state/relay.log"
     local found='[.terminals[] | select((.where // "") | startswith("waldo-join ") and endswith(" / " + $tab))]'
     listed="$(hc ls --json)"
     for name in alice bob carol; do
@@ -57,17 +59,17 @@ sleeps() {
 
 # du -sk of each identity's models/ and work/ (alice's home is the account's; bob's and carol's have their own HOME),
 # the store they share, the relay's packages and the shared shard cache, under a heading of the time and what's
-# happening, appended to ~/.waldo/join/code-1-du.txt and printed. A path du can't read says so in the record too, and
+# happening, appended to code-1-du.txt in waldo-join's home and printed. A path du can't read says so in the record too, and
 # the rest still go. The note is one line, or it could write a heading and readings of its own.
 disk() {
-    local join="$HOME/.waldo/join" paths=() name reading
+    local paths=() name reading
     case "${1:-}" in *$'\n'*) usage ;; esac
     for name in alice bob carol; do
-        local home="$join/homes/$name/.waldo/join/$name"
+        local home="$join/homes/$name/.waldo-join/$name"
         [ "$name" = alice ] && home="$join/alice"
         paths+=("$home/models" "$home/work")
     done
-    paths+=(/var/tmp/waldo-join "$HOME/.waldo/relay/state/packages" "$HOME/.waldo/lookaside")
+    paths+=(/var/tmp/waldo-join "$join/relay/state/packages" "$HOME/.waldo/lookaside")
     reading="$(du -sk "${paths[@]}" 2>&1)" || true
     printf '%s\n%s\n' "$(date '+%Y-%m-%d %H:%M')${1:+ $1}" "$reading" | tee -a "$join/code-1-du.txt"
 }
