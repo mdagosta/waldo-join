@@ -70,7 +70,9 @@ thermostat.
 - It stays running from segment to segment: when one is complete it waits for
   the organizer to announce a segment that lists it, and it stops once the
   series' last segment is finished with none after it. So the organizer
-  announces the next segment before finishing the current one.
+  announces the next segment before finishing the current one. (2027-01-01,
+  relay-chores: it no longer stops; after a finished segment it waits for the
+  next, as between segments, until the user stops it.)
 - A series compares its segments with a gate on a fixed evaluation set, the same
   in every segment's run file: each segment's held-out records are seeded by its
   run's name, so a later segment's may include records an earlier one trained on.

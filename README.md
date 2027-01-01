@@ -48,7 +48,8 @@ new one stops and says to move it.
 ```
 ./relay.py --app-id <id> --installation <number>    # key in ~/.config/waldo-join/relay/spike.pem; serves 127.0.0.1:8787
 ./relay.py --url /path/to/runs.git                  # no App: commits by pushing, as the tests do
-./relay.py announce <series> runs/<run>             # organizer: a series' next segment, then finish <series> ends the one before
+./relay.py announce <series> runs/<run>             # organizer: a series' next segment
+./relay.py finish <series> runs/<run>               # organizer: ends the running segment, named, so as not to end the next
 ./relay.py next <series> --from <merge record>      # organizer: writes the next segment from a merge, for review
 ./relay.py start <series>                           # organizer: a laddered series' first segment, from its first rung
 ./relay.py branch <series> --from <merge record> --name <run> [--merge <step>]  # organizer: an experiment's arm
@@ -114,7 +115,10 @@ with `--waldo <a join-build waldo>` can join it.
 
 Once a segment's rounds begin, its run file and the files beside it stay as they are (its
 `waldo-join.yaml` may change): join would take an edit as a new run from round 0, so the relay takes no more of its records and won't roll it, and
-waldo-join won't join it; start a new segment instead. Once every series a segment is in has
+waldo-join won't join it; start a new segment instead. A series with no plan (an arm, a
+fine-tuning run) finishes its segment by its rounds once the segment after it is announced, with
+no `finish` needed; with nothing after it, it stays open, and its joiners wait. After a finished
+segment with nothing announced, waldo-join waits for the next too, as it does between segments. Once every series a segment is in has
 finished it, the relay writes `ended.yaml` beside its run file, and join prunes all of it but the
 merge the next one starts from. Size a segment's units so each round is real
 compute, hours rather than minutes: the relay syncs every minute either way, and a long inner loop

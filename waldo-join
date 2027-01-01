@@ -682,13 +682,17 @@ def rebased(text, name, base, identities=None, merge=None, rounds=None, replicas
 
 
 # The next segment's run file, headed by where it came from; full-line comments naming the series' segments described the old one.
-def roll(text, name, base, identities, header, merge=None, rounds=None, replicas=None, seed=True, accounts=None):
+# An arm (comments=True) keeps what it compares by, and so the comments naming its source, all but the header an earlier
+# roll, next or branch wrote.
+def roll(text, name, base, identities, header, merge=None, rounds=None, replicas=None, seed=True, accounts=None, comments=False):
     old = str(join_block(text).get("name") or "")
     stem = re.sub(r"[0-9]+$", "", old)
     named = re.compile(r"(?<![A-Za-z0-9._-])" + re.escape(stem) + (r"[0-9]+" if stem != old else "") + r"(?![A-Za-z0-9_-])")
+    if comments:
+        named = re.compile(r"^#\s*" + named.pattern + r": (rolled by the relay|written by relay\.py) ")
     written = rebased(text, name, base, identities, merge, rounds, replicas, seed, accounts)
     return f"# {header}\n" + "".join(line for line in written.splitlines(keepends=True)
-                                     if not (line.lstrip().startswith("#") and old and named.search(line)))
+                                     if not (line.lstrip().startswith("#") and old and named.search(line.lstrip())))
 
 
 def next_name(last):
@@ -1209,6 +1213,7 @@ class Joiner:
         self.prepared, self.noted, self.failures, self.errors, self.completed, self.unsent = None, None, 0, 0, None, None
         self.offline, self.battery, self.clock, self.clock_lock = None, False, (time.time(), time.monotonic()), threading.Lock()
         self.left, self.unanswered, self.power_lock, self.unwritten, self.unread = set(), [], threading.Lock(), False, False
+        self.unanswered_why = {}  # each waiting merge's reason, noted when it changes, not at every turn's answer()
         self.started = subprocess.run(["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
         screen.log.header = f"waldo-join {self.version(self.started)}"
 
@@ -1910,7 +1915,9 @@ class Joiner:
         model = next((name for name in names if FILE.fullmatch(name) and (self.home / "models" / name).is_dir()), None)
         def later(why):
             self.unanswered = [*self.unanswered, (merge, prompts, mode)][-3:]
-            screen.note(f"prompts: {merge['model']} {why}")
+            if self.unanswered_why.get(merge["model"]) != why:
+                self.unanswered_why[merge["model"]] = why
+                screen.note(f"prompts: {merge['model']} {why}")
         if not model or self.power():
             return later("isn't on this machine yet; answering them once a pass fetches it" if not model else "waits for AC power")
         self.training.set()
@@ -2102,11 +2109,10 @@ class Joiner:
             return False
         self.answer()  # prompts that waited for AC, whether or not a pass comes
         if where is None and (page["run"] == self.completed or page["state"] == "finished" and self.listed(clone, page["run"], public)):
-            if page["state"] == "finished" and not self.unsent:
-                if not (self.unanswered and self.power()):
-                    say(f"{page['run']} is finished, and the series has no segment after it; done", "done")
-                    return True
-                self.display("waiting for AC power to answer the last prompts", "→")
+            if page["state"] == "finished" and not self.unsent:  # the organizer may announce another: wait, as between segments
+                self.note(f"{page['run']} is finished; waiting for the organizer to announce the segment after it that lists {self.identity}")
+                self.display("waiting for AC power to answer the last prompts" if self.unanswered and self.power()
+                             else f"{Path(page['run']).name} finished; waiting for the next", "→")
             else:
                 self.note(f"waiting for the organizer to announce the segment after {page['run']} that lists {self.identity}")
                 self.display(f"waiting for the segment after {Path(page['run']).name}", "→")

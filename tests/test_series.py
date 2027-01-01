@@ -1,5 +1,6 @@
 import argparse
 import hashlib
+import io
 import json
 import os
 import sqlite3
@@ -332,6 +333,84 @@ class SeriesTest(World):
         self.assertEqual(list(joiner.identity_keys(joiner.join_block(self.relay.clone.text("runs/live-2/run.yaml")))), ["alice"])
         self.assertEqual(self.relay.clone.git("log", "-1", "--format=%B", "origin/main").split("\n")[0], "live-2: rolled from live-1, round 0")
 
+    # An arm or a fine-tuning run has no plan to roll it, so once the segment after it is announced it ends by its rounds:
+    # finished, as `relay.py finish` would, and ended.yaml follows, once its last round is decided and not before.
+    def test_a_segment_without_a_plan_finishes_by_its_rounds_for_the_next(self):
+        self.segment("live-1")
+        self.segment("live-2")
+        self.merge("live-1", 0)
+        with unittest.mock.patch("sys.stderr"):
+            self.relay.rolls()
+        self.assertEqual(self.relay.page("live")["run"], "runs/live-1", "round 1 of 2 is still to come")
+        self.merge("live-1", 1)
+        with unittest.mock.patch("sys.stderr"):
+            self.relay.rolls()
+            self.relay.rolls()
+        self.assertEqual(self.relay.page("live")["run"], "runs/live-2")
+        self.assertIsNotNone(self.relay.clone.text(f"runs/live-1/{joiner.ENDED}"))
+
+    # A finish from the command line, with the serving relay finishing the same segment by its rounds between the
+    # finish's read and its write (two processes, one database): the next segment stays open.
+    def test_a_finish_racing_the_relays_own_finish_leaves_the_next_open(self):
+        self.segment("live-1")
+        self.segment("live-2")
+        self.merge("live-1", 0)
+        self.merge("live-1", 1)
+        command_line, read = relay.Relay(self.relay.clone, self.relay.committer, self.relay.database, head=lambda: "a" * 40), relay.Relay.segments
+
+        def racing(self_, series, db=None):
+            answer = read(self_, series, db)
+            if self_ is command_line:
+                with unittest.mock.patch("sys.stderr"):
+                    self.relay.rolls()
+            return answer
+        with unittest.mock.patch.object(relay.Relay, "segments", racing), self.assertRaisesRegex(ValueError, "runs/live-1 is already finished"):
+            command_line.finish("live", "runs/live-1")
+        self.assertEqual(dict(self.relay.db.execute("SELECT run, state FROM segments WHERE series = 'live'").fetchall()),
+                         {"runs/live-1": "finished", "runs/live-2": "open"})
+
+    # With nothing after it, it stays open: a plan pushed later rolls it ("A series can roll itself instead").
+    def test_a_segment_without_a_plan_or_a_next_stays_for_a_plan_to_roll(self):
+        self.segment("live-1")
+        self.merge("live-1", 0)
+        self.merge("live-1", 1)
+        with unittest.mock.patch("sys.stderr"):
+            self.relay.rolls()
+        self.assertEqual(self.relay.page("live")["state"], "open")
+        self.plan()
+        with unittest.mock.patch("sys.stderr"):
+            self.relay.rolls()
+        self.assertEqual(self.relay.page("live")["run"], "runs/live-2")
+
+    # Its rounds shortened after they began (the README says start a new segment instead): not finished by the edited file,
+    # which would have prune take the newest merge.
+    def test_an_edited_segment_isnt_finished_by_its_edited_rounds(self):
+        self.segment("live-1", rounds="{pretrain: 4}")
+        self.segment("live-2")
+        for round_number in range(3):
+            self.merge("live-1", round_number)
+        with self.relay.lock:
+            self.relay.clone.fetch()
+        text = self.relay.clone.text("runs/live-1/run.yaml")
+        self.push({"runs/live-1/run.yaml": text.replace("pretrain: 4", "pretrain: 2")}, "shorten")
+        with unittest.mock.patch("sys.stderr", io.StringIO()) as errors:
+            self.relay.rolls()
+        self.assertEqual(self.relay.page("live")["run"], "runs/live-1")
+        self.assertIn("live: not finishing runs/live-1 by its rounds: its run.yaml or a file beside it changed after they began; "
+                      "relay.py finish live runs/live-1 ends it", errors.getvalue())
+
+    # A segment announced with its last round already decided rolls on the next pass, not after some later commit.
+    def test_a_segment_announced_after_the_relay_looked_rolls_at_once(self):
+        self.plan()
+        self.push({"runs/live-1/run.yaml": self.body()})
+        self.merge("live-1", 0)
+        with unittest.mock.patch("sys.stderr"):
+            self.relay.rolls()
+        self.relay.announce("live", "runs/live-1")
+        with unittest.mock.patch("sys.stderr"):
+            self.relay.rolls()
+        self.assertEqual(self.relay.page("live")["run"], "runs/live-2")
+
     def test_a_batchs_subject_names_who_signed_up(self):
         requests = [f"series/live/requests/{name}.yaml" for name in ("carol", "danny", "erin", "fay", "gus", "hal")]
         record = "runs/live-1/rounds/round-0000/claims/py-a-1.yaml"
@@ -383,6 +462,21 @@ class SeriesTest(World):
         self.assertEqual((joiner.join_block(text).get("seed"), files), (None, {"pins.yaml": pins}), "the series going on")
         _, text, _, _, files = self.relay.branch("arms", path, "a" * 40, "arm-b1")
         self.assertEqual((joiner.join_block(text).get("seed"), files), ("arm-0", {"pins.yaml": pins}), "an arm keeps what it compares by")
+
+    # An arm keeps its source's seed and settings, so comments naming the source still say true things; only the header an
+    # earlier next or branch wrote goes. The series going on drops both: they described the segment before.
+    def test_branch_keeps_the_comments_next_drops(self):
+        header = "# live-1: written by relay.py next from runs/live-0/rounds/round-0001/merges/alice.yaml\n"
+        kept = "  # seed: live-1's, so each arm sees live-1's records in its order\n"
+        self.raw_segment("live-1", header + self.body(kept + "  seed: arm-0\n"))
+        self.merge("live-1", 0)
+        path = "runs/live-1/rounds/round-0000/merges/alice.yaml"
+        _, text, _, _, _ = self.relay.branch("arms", path, "a" * 40, "arm-b1")
+        self.assertIn(kept, text)
+        self.assertNotIn(header, text)
+        _, text, _, _, _ = self.relay.following("live", path, "a" * 40)
+        self.assertNotIn(kept, text)
+        self.assertNotIn(header, text)
 
     # Join needs pins to walk once, so every identity walks the same corpus: a segment without them can't start.
     def test_a_walk_once_segment_without_its_pins_isnt_announced(self):
@@ -967,6 +1061,7 @@ class SeriesTest(World):
             with open(os.path.join(grown, name), "w") as file:
                 file.write(content)
             files[name] = hashlib.sha256(content.encode()).hexdigest()
+        open(os.path.join(grown, ".DS_Store"), "w").close()  # Finder's, not a package file
         with self.assertRaisesRegex(ValueError, "isn't on the relay yet: alice's waldo-join uploads it while live-1 runs"):
             self.relay.branch("arms", path, "a" * 40, "arm-g1", grown=grown)
         for digest in files.values():

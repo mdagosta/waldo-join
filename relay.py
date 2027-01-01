@@ -8,6 +8,7 @@
 
 import argparse
 import base64
+import contextlib
 import datetime
 import functools
 import hashlib
@@ -41,6 +42,7 @@ RECORD = re.compile(r"^runs/([a-z0-9][a-z0-9._-]{0,63})/rounds/round-([0-9]{4})/
 KINDS = {"claims": "waldo-join-claim", "submissions": "waldo-join-submission", "merges": "waldo-join-merge"}
 KEPT_ROUNDS = 2  # rounds before the last decided one whose packages stay, for hand merges and a look back (docs/pruning.md)
 MAX_BODY = 1 << 20
+MAX_PACKAGE = 16 << 30  # a carrying unit's optimizer state is 8 bytes a parameter: 2 GiB stopped at about 270M
 NOT_A_RECORD = "not a record path: runs/<run>/rounds/round-NNNN/{claims,submissions,merges}/<name>.yaml"
 RUSH = 10  # seconds from one commit to a 409's early one; a 409 sooner waits out the rest
 SIGNOFF = re.compile(r"^(.+) <[^<>\s]+>$")
@@ -383,12 +385,12 @@ class Directory:
 
 
 class Relay:
-    def __init__(self, clone, committer, database, interval=60, now=time.time, public="http://127.0.0.1:8787", packages=None, max_package=2 << 30,
+    def __init__(self, clone, committer, database, interval=60, now=time.time, public="http://127.0.0.1:8787", packages=None, max_package=MAX_PACKAGE,
                  head=main_head):
         self.clone, self.committer, self.interval, self.now, self.head = clone, committer, interval, now, head
         self.public, self.packages, self.max_package = public.rstrip("/"), packages, max_package
         self.lock, self.pruned = threading.Lock(), {}  # each segment's (tree and state, files pruning may delete, files kept)
-        self.db = sqlite3.connect(database, check_same_thread=False, isolation_level=None)
+        self.database, self.db = database, sqlite3.connect(database, check_same_thread=False, isolation_level=None)
         self.db.execute("CREATE TABLE IF NOT EXISTS queue (path TEXT PRIMARY KEY, record TEXT, signature TEXT, message TEXT, signoff TEXT)")
         self.db.execute("CREATE TABLE IF NOT EXISTS segments (series TEXT, number INTEGER, run TEXT, state TEXT, PRIMARY KEY (series, number))")
         if "ends_after" not in [row[1] for row in self.db.execute("PRAGMA table_info(segments)")]:  # one way: older relays can't insert
@@ -397,17 +399,19 @@ class Relay:
         self.committed, self.rolled, self.rush, self.said, self.checked, self.seen = 0.0, 0.0, RUSH, {}, {}, None
         self.ended, self.edits = set(), {}  # runs marked ended, or found so; each run's (tip, edited at it)
 
-    def segments(self, series):
-        rows = self.db.execute("SELECT run, state, ends_after FROM segments WHERE series = ? ORDER BY number", (series,)).fetchall()
+    def segments(self, series, db=None):
+        rows = (db or self.db).execute("SELECT run, state, ends_after FROM segments WHERE series = ? ORDER BY number", (series,)).fetchall()
         if not rows:
             return None, None
         index = next((index for index, (_, state, _) in enumerate(rows) if state != "finished"), len(rows) - 1)
         following = rows[index + 1] if index + 1 < len(rows) else None
         return dict(zip(("run", "state", "ends_after"), rows[index])), following and dict(zip(("run", "state"), following[:2]))
 
+    # Read with a connection of its own, not under the lock a roll or prune holds for as long as it takes: joiners ask every
+    # minute, and give up after one.
     def page(self, series):
-        with self.lock:
-            current, following = self.segments(series)
+        with contextlib.closing(sqlite3.connect(self.database)) as reading:
+            current, following = self.segments(series, reading)
         if not current:
             return None
         repo = re.sub(r"://[^/@]*@", "://", self.clone.url.removesuffix(".git") if "://" in self.clone.url else self.clone.url)
@@ -436,13 +440,19 @@ class Relay:
             number = self.db.execute("SELECT count(*) FROM segments WHERE series = ?", (series,)).fetchone()[0]
             self.db.execute("INSERT INTO segments (series, number, run, state) VALUES (?, ?, ?, 'open')", (series, number + 1, run))
 
-    def finish(self, series):
+    # run, if given, must be the segment finished: the relay finishes an unplanned one by its rounds once the next is
+    # announced, and a finish out of habit would then end that next one.
+    def finish(self, series, run=None):
         with self.lock:
             current, _ = self.segments(series)
             if not current or current["state"] == "finished":
                 raise ValueError(f"{series} has no segment to finish")
-            self.db.execute("UPDATE segments SET state = 'finished' WHERE series = ? AND number = "
-                            "(SELECT min(number) FROM segments WHERE series = ? AND state != 'finished')", (series, series))
+            if run is not None and run != current["run"]:
+                raise ValueError(f"{series}'s running segment is {current['run']}, not {run}")
+            # By its run, not the lowest open: the serving relay, another process, may have finished it since the read.
+            if not self.db.execute("UPDATE segments SET state = 'finished' WHERE series = ? AND run = ? AND state != 'finished'",
+                                   (series, current["run"])).rowcount:
+                raise ValueError(f"{current['run']} is already finished")
 
     # The segment after the series' last: its run file, renamed and based on the merge a round decided, and its sidecar.
     def following(self, series, merge_path, waldo, name=None):
@@ -503,7 +513,7 @@ class Relay:
         if not url.startswith("file://"):  # joiners would fetch it from the grower's Hugging Face account: later
             raise ValueError("--grown takes a package in a file:// store; a huggingface store's grown base is written by hand")
         parts = os.path.normpath(os.path.abspath(grown)).split(os.sep)[-3:]
-        names = sorted(os.listdir(grown)) if os.path.isdir(grown) else []
+        names = sorted(name for name in os.listdir(grown) if not name.startswith(".")) if os.path.isdir(grown) else []  # not Finder's .DS_Store
         if "model.safetensors" not in names or not all(waldo_join().FILE.fullmatch(part) for part in parts + names) \
                 or not all(os.path.isfile(os.path.join(grown, name)) for name in names):
             raise ValueError("--grown names a package directory with model.safetensors, as a store keeps it: <store>/<run>/<identity>/<model>")
@@ -558,7 +568,7 @@ class Relay:
             rounds = {**(yaml.load(plan_text, Loader=Unique)["join"].get("rounds") or {}), **rounds}
         # An arm keeps the seed it compares by; the series going on takes its own, a fresh order (walk once starts again).
         text = joiner.roll(plan_text, name, base, None, f"{name}: written by relay.py {'branch' if arm else 'next'} from {merge_path}",
-                           step, rounds, seed=arm)
+                           step, rounds, seed=arm, comments=arm)
         rebuilt(plan_text, text, name, base, merge=step, rounds=rounds, seed=arm)
         return f"runs/{name}", text, sidecar, was, files
 
@@ -679,8 +689,9 @@ class Relay:
         with self.lock:
             self.clone.fetch()
             self.mark_ended()  # before the tip check: finish changes only the state
-            tip, failed = self.clone.git("rev-parse", f"origin/{self.clone.branch}"), False
-            if tip == self.seen:
+            # The tip and the segments: an announce or finish, by `relay.py` in another process too, is looked at at once.
+            looked, failed = (self.clone.git("rev-parse", f"origin/{self.clone.branch}"), self.db.execute("SELECT * FROM segments").fetchall()), False
+            if looked == self.seen:
                 return
             runs = [run for (run,) in self.db.execute("SELECT DISTINCT run FROM segments")]
         head = self.head()  # off the lock, so a slow GitHub holds up no record
@@ -697,7 +708,7 @@ class Relay:
                     failed = True
                     self.say(series, f"didn't roll: {error}")
             self.prune()
-            self.seen = None if failed else tip
+            self.seen = None if failed else looked
 
     # A segment finished in every series it's in has ended, however many rounds it began: ended.yaml beside its run file
     # says so to join, which then prunes all of it but the merge a later segment starts from.
@@ -778,6 +789,15 @@ class Relay:
         current, following = self.segments(series)
         if why and self.clone.text(f"series/{series}.yaml") is not None:
             return self.say(series, f"not rolling: series/{series}.yaml doesn't check: {why}")
+        # An arm or fine-tuning, with the segment after it announced: it ends by its rounds, so its joiners go on to the next.
+        # With nothing after it, it stays open for a plan pushed later to roll; its joiners wait either way.
+        if not plan and current and current["state"] != "finished" and following:
+            if self.edited(current["run"]):
+                return self.say(series, f"not finishing {current['run']} by its rounds: its run.yaml or a file beside it changed "
+                                        f"after they began; relay.py finish {series} {current['run']} ends it")
+            if joiner.segment_end(self.clone.text(f"{current['run']}/run.yaml") or "", self.records(current["run"])):
+                self.db.execute("UPDATE segments SET state = 'finished' WHERE series = ? AND run = ?", (series, current["run"]))
+                return self.say(series, f"{current['run']} decided its last round; finished, for {following['run']}")
         if not plan or plan.get("paused") or not current or current["state"] == "finished" or following:
             return None
         last, tip = current["run"], self.clone.git("rev-parse", f"origin/{self.clone.branch}")
@@ -1003,6 +1023,13 @@ class Handler(BaseHTTPRequestHandler):
         why, self.refusal = getattr(self, "refusal", None), None
         self.log_message('"%s" %s %s%s', self.requestline, getattr(code, "value", code), size, f": {why}" if why else "")
 
+    # A joiner that gave up on a slow reply: one line, not socketserver's traceback.
+    def handle(self):
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError) as error:
+            print(f"{getattr(self, 'command', None)} {getattr(self, 'path', None)}: the client went away ({type(error).__name__})", file=sys.stderr)
+
     def unavailable(self, error):
         print(f"503 {self.command} {self.path}: {error}", file=sys.stderr)
         cause = "can't reach the runs repo" if isinstance(error, subprocess.CalledProcessError) else "hit an error"
@@ -1045,10 +1072,12 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400, {"error": f"send JSON with {', '.join(fields)}" + (" and signoffs" if self.path == "/records" else "")})
         try:
             if self.path == "/requests":
-                return self.reply(*self.relay.request(body["series"], body["record"], body["signature"]))
-            self.reply(*self.relay.submit(body["path"], body["record"], body["signature"], body.get("signoffs")))
+                answer = self.relay.request(body["series"], body["record"], body["signature"])
+            else:
+                answer = self.relay.submit(body["path"], body["record"], body["signature"], body.get("signoffs"))
         except Exception as error:
-            self.unavailable(error)
+            return self.unavailable(error)
+        self.reply(*answer)  # a client gone by now is handle()'s: the record is taken, not a 503
 
     def upload(self, sha256):
         self.close_connection = True  # a refusal leaves the body unread
@@ -1176,12 +1205,14 @@ def main():
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--public-url", help="where contributors reach this relay; http://127.0.0.1:<port> by default")
     parser.add_argument("--packages", help="the package directory; <state>/packages by default")
-    parser.add_argument("--max-package", type=int, default=2 << 30, help="the largest package, in bytes")
+    parser.add_argument("--max-package", type=int, default=MAX_PACKAGE, help="the largest package, in bytes")
     commands = parser.add_subparsers(dest="command", help="without one, serve")
     announcing = commands.add_parser("announce", help="add a segment to a series, creating it: a run directory in the runs repo")
     announcing.add_argument("series")
     announcing.add_argument("run", help="runs/<run>")
-    commands.add_parser("finish", help="mark a series' current segment finished").add_argument("series")
+    finishing = commands.add_parser("finish", help="mark a series' running segment finished, named so a finish out of habit can't end the next")
+    finishing.add_argument("series")
+    finishing.add_argument("run", help="runs/<run>, the segment running now")
     writing = commands.add_parser("next", help="write the segment after a series' last, based on one of its merges, for review")
     writing.add_argument("series")
     writing.add_argument("--from", dest="merge", required=True, help="the merge record: runs/<run>/rounds/round-NNNN/merges/<identity>.yaml, or its path in any clone")
@@ -1223,7 +1254,7 @@ def main():
     if args.command:
         organizer = Relay(clone, clone, os.path.join(args.state, "queue.sqlite"), public=public)
         try:
-            organizer.announce(args.series, args.run) if args.command == "announce" else organizer.finish(args.series)
+            organizer.announce(args.series, args.run) if args.command == "announce" else organizer.finish(args.series, args.run)
         except ValueError as error:
             sys.exit(f"relay: {error}")
         print(json.dumps(organizer.page(args.series), indent=2))

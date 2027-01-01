@@ -198,9 +198,10 @@ class WaldoJoinTest(World):
         self.until(lambda: all(f"waiting for the organizer to announce the segment after runs/{SEGMENT}" in self.output(root) for root, _ in machines.values()),
                    "both to finish the round and wait for the next segment")
         self.relay.finish("python")
+        finished = f"runs/{SEGMENT} is finished; waiting for the organizer to announce the segment after it"
+        self.until(lambda: all(finished in self.output(root) for root, _ in machines.values()), "both to wait past the finished segment")
         for identity, (root, process) in machines.items():
-            self.assertEqual(process.wait(timeout=120), 0, self.output(root))
-            self.assertIn(f"runs/{SEGMENT} is finished, and the series has no segment after it; done", self.output(root))
+            self.assertIsNone(process.poll(), "waiting for the next, not exited")
             with open(os.path.join(root, "home", ".waldo-join", identity, "waldo-config.json")) as file:
                 settings = json.load(file)
             self.assertEqual(settings["gpu.throttle"], "0.2500", "the thermostat's start: half the throttle")
@@ -261,8 +262,10 @@ class WaldoJoinTest(World):
         for identity, line in (("alice", f"carol joined {following}"), ("bob", f"carol joined {following}"), ("carol", f"you joined {following}")):
             self.assertIn(line, self.output(machines[identity][0]))
         self.relay.finish("python")
-        for identity, (root, process) in machines.items():
-            self.assertEqual(process.wait(timeout=120), 0, self.output(root))
+        self.until(lambda: all(f"{following} is finished; waiting for the organizer" in self.output(root) for root, _ in machines.values()),
+                   "the three to wait past the finished segment")
+        self.until(lambda: subprocess.run(["git", "-C", self.runs, "cat-file", "-e", f"main:runs/{following}/{waldo_join.ENDED}"]).returncode == 0,
+                   "the relay's ended.yaml, pushed before the seed's push below, not during it")
         dave = self.joiner("dave", None)
         clone = dave.clone(self.relay.page("python"))
         self.assertIsNone(dave.rederive({"series": "python"}, clone, f"runs/{following}"))
@@ -760,6 +763,23 @@ class WaldoJoinTest(World):
         alice.answer()
         alice.run_waldo.assert_called_once()
 
+    # Prompts waiting for a merge no pass will fetch, as after a finished segment: noted once, not at every turn's answer().
+    def test_prompts_waiting_are_noted_once_not_every_turn(self):
+        alice = self.joiner("alice", None)
+        merge, prompts = {"model": "waldo-x-r0000-merge", "model_sha256": "a" * 64}, [{"prompt": "def add("}]
+        alice.power = lambda: False
+        with unittest.mock.patch.object(waldo_join.screen, "note") as noted:
+            alice.chat(merge, prompts)
+            for _ in range(3):
+                alice.answer()
+            self.assertEqual(noted.call_count, 1)
+            (alice.home / "models" / merge["model"]).mkdir(parents=True)
+            alice.power = lambda: True
+            alice.answer()
+        self.assertEqual([call.args[0] for call in noted.call_args_list],
+                         [f"prompts: {merge['model']} isn't on this machine yet; answering them once a pass fetches it",
+                          f"prompts: {merge['model']} waits for AC power"], "a new reason is noted")
+
     # The series' last merge, seen on battery: its prompts are answered back on AC, before waldo-join is done.
     def test_prompts_queued_on_battery_are_answered_on_ac_without_a_pass(self):
         alice = self.joiner("alice", None)
@@ -774,11 +794,13 @@ class WaldoJoinTest(World):
         power = [True]
         alice.power = lambda: power[0]
         alice.chat(merge, prompts)
-        with unittest.mock.patch("builtins.print"), unittest.mock.patch.object(waldo_join.time, "sleep"):
-            self.assertFalse(alice.turn(None), "not done while prompts wait for AC")
-            self.assertFalse(alice.run_waldo.called)
+        with unittest.mock.patch("builtins.print"), unittest.mock.patch.object(waldo_join.time, "sleep"), \
+                unittest.mock.patch.object(alice, "display", wraps=alice.display) as shown:
+            alice.turn(None)
+            self.assertFalse(alice.run_waldo.called, "the prompts wait for AC")
+            shown.assert_called_with("waiting for AC power to answer the last prompts", "→")
             power[0] = False
-            self.assertTrue(alice.turn(None))
+            alice.turn(None)
         alice.run_waldo.assert_called_once()
 
     # Unplugged while the prompts run, waldo waits at throttle 0 till the timeout: they wait for AC again, not skipped.
@@ -1533,7 +1555,7 @@ class WaldoJoinTest(World):
         with self.assertRaisesRegex(SystemExit, "move it aside"):
             alice.clone({"repo": self.runs})
 
-    def test_a_failed_upload_is_retried_before_the_series_is_done(self):
+    def test_a_failed_upload_is_retried_after_its_segment_is_finished(self):
         self.add_run(SEGMENT, self.keys, "  store: file:///var/tmp/waldo-join\n")
         self.relay.announce("python", f"runs/{SEGMENT}")
         self.relay.finish("python")
@@ -1541,8 +1563,12 @@ class WaldoJoinTest(World):
         alice.completed = alice.unsent = f"runs/{SEGMENT}"
         pending = [1, 0]
         alice.sync = lambda page, clone, run, plan, quiet=False: pending.pop(0)
-        self.assertFalse(alice.turn("ssh-ed25519 AAAA"), "an upload is still to go")
-        self.assertTrue(alice.turn("ssh-ed25519 AAAA"))
+        with unittest.mock.patch("builtins.print"):
+            alice.turn("ssh-ed25519 AAAA")
+            self.assertNotIn("is finished; waiting", alice.noted, "an upload is still to go")
+            alice.turn("ssh-ed25519 AAAA")
+        self.assertEqual(pending, [], "sent the second time")
+        self.assertIn(f"runs/{SEGMENT} is finished; waiting for the organizer to announce the segment after it", alice.noted)
 
     def test_a_clone_left_mid_rebase_still_reads(self):
         alice = self.joiner("alice", None)

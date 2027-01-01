@@ -70,6 +70,19 @@ class EndpointTest(World):
         self.assertEqual(json.loads(announced.stdout)["run"], f"runs/{RUN}")
         self.assertEqual(self.page("python")["state"], "open", "the serving relay sees it")
 
+    # finish names the segment it ends: the relay finishes an unplanned one by its rounds once the next is announced, so a
+    # finish out of habit, for the one before, is refused rather than ending the next.
+    def test_the_organizer_finishes_a_segment_by_its_name(self):
+        state = os.path.dirname(self.relay.clone.directory)
+        relay_py = [sys.executable, os.path.join(ROOT, "relay.py"), "--url", self.runs, "--state", state]
+        self.relay.announce("python", f"runs/{RUN}")
+        refused = subprocess.run([*relay_py, "finish", "python", "runs/other"], capture_output=True, text=True)
+        self.assertEqual((refused.returncode, self.page("python")["state"]), (1, "open"))
+        self.assertIn(f"python's running segment is runs/{RUN}, not runs/other", refused.stderr)
+        finished = subprocess.run([*relay_py, "finish", "python", f"runs/{RUN}"], capture_output=True, text=True)
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        self.assertEqual(self.page("python")["state"], "finished")
+
     # Every line the relay prints goes to <state>/relay.log too, with a time, rotated as waldo-join's log is.
     def test_what_the_relay_prints_goes_to_its_log_too(self):
         state = os.path.dirname(self.relay.clone.directory)
@@ -176,6 +189,14 @@ class EndpointTest(World):
         self.relay.clone.url = "https://x-access-token:secret@github.com/o/runs.git"
         self.relay.announce("python", f"runs/{RUN}")
         self.assertEqual(self.page("python")["repo"], "https://github.com/o/runs")
+
+    # A unit carrying its optimizer state uploads m and v in float32, 8 bytes a parameter: past 2 GiB at about 270M.
+    def test_a_package_of_carried_state_past_2_gib_is_taken(self):
+        for size, status in (((2 << 30) + 1, 403), ((16 << 30) + 1, 413)):  # 403: past the size check, for no run's package
+            with self.subTest(size=size), socket.create_connection(("127.0.0.1", int(self.url.split(":")[2].strip("/")))) as posting:
+                posting.sendall(f"POST /packages/{'a' * 64} HTTP/1.1\r\nContent-Length: {size}\r\nX-Waldo-Run: runs/{RUN}\r\n"
+                                f"X-Waldo-Identity: alice\r\nX-Waldo-Signature: \r\n\r\n".encode())
+                self.assertEqual(posting.makefile("rb").readline().split()[1], str(status).encode())
 
     def test_an_upload_cut_off_leaves_nothing_behind(self):
         self.relay.announce("python", f"runs/{RUN}")

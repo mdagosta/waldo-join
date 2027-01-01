@@ -1,4 +1,5 @@
 import http.client
+import io
 import json
 import os
 import shutil
@@ -158,6 +159,59 @@ class World(unittest.TestCase):
 
 
 class RelayTest(World):
+    def get(self, path, timeout):
+        connection = http.client.HTTPConnection("127.0.0.1", int(self.url.split(":")[2].strip("/")), timeout=timeout)
+        self.addCleanup(connection.close)
+        connection.request("GET", path)
+        return connection.getresponse()
+
+    # A roll, a prune or the first pass after a restart holds the lock for as long as it takes; the joiners' page, asked
+    # every minute with a minute's timeout, doesn't wait on it (2026-12-26 and 27: 2 minutes, and the three gave up).
+    def test_the_page_answers_while_a_roll_holds_the_lock(self):
+        self.relay.announce("python", f"runs/{RUN}")
+        rolling, release = threading.Event(), threading.Event()
+
+        def slow(relay_self, series, head=None):
+            rolling.set()
+            release.wait(10)
+        with unittest.mock.patch.object(relay.Relay, "roll", slow):
+            rolls = threading.Thread(target=self.relay.rolls)
+            rolls.start()
+            self.addCleanup(rolls.join, 10)
+            self.addCleanup(release.set)
+            self.assertTrue(rolling.wait(10))
+            response = self.get("/runs/python", timeout=2)
+            self.assertEqual((response.status, json.loads(response.read())["run"]), (200, f"runs/{RUN}"))
+
+    # The joiner gave up on a slow reply: one line, not a traceback, and for a record taken, not a 503.
+    def test_a_reply_to_a_client_gone_is_one_line(self):
+        self.relay.announce("python", f"runs/{RUN}")
+        page, submit = self.relay.page, self.relay.submit
+        padding = "x" * (4 << 20)  # more than a socket buffer, so the write fails
+
+        def slow(answer):
+            time.sleep(1)
+            return answer
+        for method, path, body in (("GET", "/runs/python", None), ("POST", "/records", json.dumps({"path": "p", "record": "r", "signature": "s"}))):
+            replied, errors = threading.Event(), io.StringIO()
+
+            def finish(handler):
+                try:
+                    relay.Handler.finish(handler)
+                finally:
+                    replied.set()
+            with self.subTest(method=method), \
+                    unittest.mock.patch.object(self.relay, "page", lambda series: slow({**page(series), "padding": padding})), \
+                    unittest.mock.patch.object(self.relay, "submit", lambda *args: slow((201, {"padding": padding}))), \
+                    unittest.mock.patch("sys.stderr", errors), unittest.mock.patch.object(Quiet, "finish", finish):
+                connection = http.client.HTTPConnection("127.0.0.1", int(self.url.split(":")[2].strip("/")), timeout=0.3)
+                connection.request(method, path, body)
+                with self.assertRaises(TimeoutError):
+                    connection.getresponse()
+                connection.close()
+                self.assertTrue(replied.wait(10))
+                self.assertRegex(errors.getvalue(), rf"^{method} {path}: the client went away \(\w+Error\)\n$")
+
     def test_record_checks(self):
         path, text = submission("alice")
         signature = sign(text, self.keys["alice"])
@@ -466,7 +520,7 @@ class StateTest(unittest.TestCase):
                     os.makedirs(home)
                     environment = {name: value for name, value in os.environ.items() if name != "WALDO_JOIN_HOME"}
                     environment.update(HOME=home, **({"WALDO_JOIN_HOME": "elsewhere"} if named else {}))
-                    subprocess.run([sys.executable, os.path.join(ROOT, "relay.py"), "--url", os.path.join(tmp, "nothing"), "finish", "python"],
+                    subprocess.run([sys.executable, os.path.join(ROOT, "relay.py"), "--url", os.path.join(tmp, "nothing"), "finish", "python", "runs/x"],
                                    env=environment, cwd=tmp, capture_output=True, timeout=60)
                     where = os.path.join(tmp, "elsewhere") if named else os.path.join(home, ".waldo-join")
                     self.assertTrue(os.path.exists(os.path.join(where, "relay", "state", "relay.log")))
@@ -480,12 +534,12 @@ class StateTest(unittest.TestCase):
             environment = {name: value for name, value in os.environ.items() if name != "WALDO_JOIN_HOME"}
             environment["HOME"] = home
             relay_py = [sys.executable, os.path.join(ROOT, "relay.py"), "--url", os.path.join(tmp, "nothing")]
-            done = subprocess.run([*relay_py, "finish", "python"], env=environment, cwd=tmp, capture_output=True, text=True, timeout=60)
+            done = subprocess.run([*relay_py, "finish", "python", "runs/x"], env=environment, cwd=tmp, capture_output=True, text=True, timeout=60)
             self.assertNotEqual(done.returncode, 0)
             self.assertIn(f"move {home}/.waldo/relay/state to {home}/.waldo-join/relay/state", done.stderr)
             self.assertEqual(os.listdir(home), [".waldo"], "no new state")
             named = os.path.join(tmp, "named")
-            subprocess.run([*relay_py, "--state", named, "finish", "python"], env=environment, cwd=tmp, capture_output=True, timeout=60)
+            subprocess.run([*relay_py, "--state", named, "finish", "python", "runs/x"], env=environment, cwd=tmp, capture_output=True, timeout=60)
             self.assertTrue(os.path.exists(os.path.join(named, "relay.log")), "a state named on purpose starts")
 
 
