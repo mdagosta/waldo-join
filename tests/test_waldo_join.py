@@ -7,12 +7,14 @@ import json
 import os
 import pwd
 import re
+import signal
 import subprocess
 import sys
 import threading
 import time
 import unittest.mock
 import urllib.error
+import urllib.request
 
 import yaml
 from test_relay import ROOT, RUN, World, git, relay, setUpModule, sign  # noqa: F401 (setUpModule runs here too)
@@ -24,8 +26,93 @@ waldo_join = importlib.util.module_from_spec(importlib.util.spec_from_loader("wa
 loader.exec_module(waldo_join)
 
 
+# What a test starts must be done before its files go: a relay commit or roll, a request the relay is answering, or a
+# machine's waldo still running then writes into a tmp being removed (the Mac, 2026-12-31: "Directory not empty:
+# .../relay/clone/.git", and the next test's "rolling failed").
+class CleanupTest(unittest.TestCase):
+    def case(self):
+        """A WaldoJoinTest set up by hand, its cleanups run, as the runner would, when this test's are."""
+        case = WaldoJoinTest("test_a_rolled_segment_cant_take_waldo_back")
+        self.addCleanup(lambda: self.assertTrue(case.doCleanups(), "a cleanup of the test raised"))
+        case.setUp()
+        return case
+
+    def test_a_tests_relay_loop_is_done_before_its_files_go(self):
+        ticking, done = threading.Event(), threading.Event()
+
+        def slow(relay_self):  # a commit to GitHub that takes its time
+            ticking.set()
+            time.sleep(1.5)
+            done.set()
+        with unittest.mock.patch.object(relay.Relay, "tick", slow):
+            case = self.case()
+            self.assertTrue(ticking.wait(10), "the loop never ticked")
+            self.assertTrue(case.doCleanups(), "a cleanup of the test raised")
+        self.assertTrue(done.is_set(), "the test's files went while its relay was still committing")
+
+    def test_a_stuck_relay_loop_fails_the_test_rather_than_hanging_it(self):
+        ticking, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def stuck(relay_self):
+            ticking.set()
+            release.wait(30)
+        with unittest.mock.patch.object(relay.Relay, "tick", stuck), unittest.mock.patch.object(relay.Relay, "rolls", lambda relay_self: None), \
+                unittest.mock.patch.object(WaldoJoinTest, "loop_seconds", 0.5):
+            case = WaldoJoinTest("test_a_rolled_segment_cant_take_waldo_back")
+            case.setUp()
+            self.assertTrue(ticking.wait(10), "the loop never ticked")
+            began = time.monotonic()
+            self.assertFalse(case.doCleanups(), "the stuck loop said")
+            self.assertLess(time.monotonic() - began, 10)
+            release.set()
+            case.loop.join(10)
+
+    def test_a_request_the_relay_is_answering_is_done_before_the_tests_files_go(self):
+        started, done = threading.Event(), threading.Event()
+
+        def slow(relay_self, series, record, signature):  # a signature check that takes its time
+            started.set()
+            time.sleep(1.5)
+            done.set()
+            return 201, {}
+        with unittest.mock.patch.object(relay.Relay, "request", slow):
+            case = self.case()
+            body = json.dumps({"series": "python", "record": "x", "signature": "y"}).encode()
+            post = urllib.request.Request(f"{case.url}requests", body, {"Content-Type": "application/json"})
+            threading.Thread(target=lambda: urllib.request.urlopen(post, timeout=10).read(), daemon=True).start()
+            self.assertTrue(started.wait(10), "the request never reached the relay")
+            self.assertTrue(case.doCleanups(), "a cleanup of the test raised")
+        self.assertTrue(done.is_set(), "the test's files went while its relay was still answering")
+
+    # macOS's killpg on a group of zombies gives EPERM, not ESRCH: a machine that exited early, unwaited, is still waited for.
+    def test_a_machine_that_already_exited_is_stopped_without_an_error(self):
+        process = subprocess.Popen([sys.executable, "-c", ""], start_new_session=True)
+        time.sleep(0.5)
+        with unittest.mock.patch.object(os, "killpg", side_effect=PermissionError(1, "Operation not permitted")):
+            WaldoJoinTest("test_a_rolled_segment_cant_take_waldo_back").stop(process)
+        self.assertEqual(process.returncode, 0)
+
+    def test_a_machines_waldo_is_gone_with_the_test(self):
+        case = self.case()
+        slow = os.path.join(case.tmp, "slow-waldo")  # a waldo step that takes its time, then writes to the store
+        with open(slow, "w") as file:
+            file.write(f'#!/bin/sh\ntouch "{case.tmp}/waldo-started"\nsleep 1\nmkdir -p "$FAKE_STORE" && touch "$FAKE_STORE/late"\n'
+                       f'exec "{case.waldo}" "$@"\n')
+        os.chmod(slow, 0o755)
+        case.waldo = slow
+        case.relay.announce("python", f"runs/{RUN}")
+        case.machine("carol")
+        case.until(lambda: os.path.exists(os.path.join(case.tmp, "waldo-started")), "waldo-join to start waldo", seconds=30)
+        self.assertTrue(case.doCleanups(), "a cleanup of the test raised")
+        time.sleep(1.5)
+        self.assertFalse(os.path.exists(case.tmp), "the machine's waldo wrote into the test's files after they went")
+
+
 # Two machines, each with its own home and store, join a series through `waldo-join` and a fake waldo.
 class WaldoJoinTest(World):
+    loop_seconds = 60  # the relay loop's pass, at the longest, before a test fails for it rather than hanging the suite
+
     def setUp(self):
         super().setUp()
         environment = unittest.mock.patch.dict(os.environ)  # each machine's home is its HOME's, not the user's WALDO_JOIN_HOME
@@ -34,8 +121,11 @@ class WaldoJoinTest(World):
         os.environ.pop("WALDO_JOIN_HOME", None)
         self.relay.now, self.relay.interval = time.time, 0.2
         stop = threading.Event()
+        self.loop = threading.Thread(target=self.relay.run, args=(stop,), daemon=True)
+        # Cleanups run last first: stopped, then done, then World's removal of tmp.
+        self.addCleanup(lambda: self.loop.join(self.loop_seconds) or self.assertFalse(self.loop.is_alive(), "the relay loop is stuck"))
         self.addCleanup(stop.set)
-        threading.Thread(target=self.relay.run, args=(stop,), daemon=True).start()
+        self.loop.start()
         self.waldo = os.path.join(self.tmp, "waldo")
         with open(self.waldo, "w") as file:
             file.write(f'#!/bin/sh\nexec "{sys.executable}" "{os.path.join(ROOT, "tests", "fake_waldo.py")}" "$@"\n')
@@ -67,9 +157,20 @@ class WaldoJoinTest(World):
             env.update(WALDO_JOIN_UPDATE_REPO=update[1], WALDO_JOIN_UPDATE_EVERY="0", WALDO_JOIN_LEVEL="0.3")
         script = os.path.join(update[0] if update else ROOT, "waldo-join")
         command = [sys.executable, script, f"{self.url}runs/python", "--store", env["FAKE_STORE"], "--wait", "0.3"]
-        process = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
-        self.addCleanup(lambda: process.poll() is None and process.kill())
+        process = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        self.addCleanup(self.stop, process)
         return root, process
+
+    def stop(self, process):
+        """Kills a machine's waldo-join with what it started (waldo, git), and waits for it."""
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:  # macOS, for a group of zombies: the machine has exited, and what it started with it
+            if process.poll() is None:
+                raise
+        process.wait()
 
     def until(self, condition, what, seconds=60):
         deadline = time.monotonic() + seconds
@@ -296,13 +397,15 @@ class WaldoJoinTest(World):
         self.add_run(SEGMENT, self.keys, f"  closers: 1\n  rounds: {{pretrain: 1}}\n  base: {{model: old, url: 'file:///s/old', model_sha256: {'e' * 64}, "
                                          f"files: {{model.safetensors: {'e' * 64}}}}}\n")
         self.add_file(f"runs/{SEGMENT}/waldo-join.yaml", f"waldo: {'b' * 40}\nprompts:\n")
+        # Announced before its records: announced after, the relay loop may roll past them first, nothing to roll yet, and
+        # count the tip as seen, so the rolls() below rolls nothing either.
+        self.relay.announce("python", f"runs/{SEGMENT}")
         rounds = f"runs/{SEGMENT}/rounds/round-0000"
         self.signed(f"{rounds}/claims/close-1.yaml", {"kind": "waldo-join-claim", "schema": 1, "run": SEGMENT, "round": 0, "slot": "close-1",
                                                       "attempt": 1, "identity": "alice"}, "alice")
         self.signed(f"{rounds}/merges/alice.yaml", {"kind": "waldo-join-merge", "schema": 1, "run": SEGMENT, "round": 0, "identity": "alice",
                                                     "model": "m0", "url": "file:///s/m0", "base_sha256": "e" * 64, "model_sha256": "a" * 64,
                                                     "files": {"model.safetensors": "a" * 64}}, "alice")
-        self.relay.announce("python", f"runs/{SEGMENT}")
         following = f"runs/{waldo_join.next_name(SEGMENT)}"
         with unittest.mock.patch("builtins.print"):
             self.relay.rolls()

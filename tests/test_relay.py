@@ -60,6 +60,10 @@ class Quiet(relay.Handler):
         pass
 
 
+class Server(ThreadingHTTPServer):
+    daemon_threads = False  # so server_close() waits for a request still being answered, before a test's files go
+
+
 # A runs repo, keys, and a relay serving it; RelayTest and the other test files build on it.
 class World(unittest.TestCase):
     def setUp(self):
@@ -75,7 +79,7 @@ class World(unittest.TestCase):
         self.seed = self.add_run(RUN, self.keys)
         self.clock = 1000.0
         self.relay = self.start()
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Quiet)
+        server = Server(("127.0.0.1", 0), Quiet)
         Quiet.relay = self.relay
         threading.Thread(target=server.serve_forever, daemon=True).start()
         self.addCleanup(server.server_close)
