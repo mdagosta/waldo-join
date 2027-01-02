@@ -392,7 +392,7 @@ class FinetuneTest(unittest.TestCase):
         os.makedirs(os.path.join(self.dir, "scores"))  # finetune.py score's, not a base
         with unittest.mock.patch("builtins.print") as printed:
             finetune.table(self.dir)
-        self.assertEqual([call.args[0] for call in printed.call_args_list][1:], ["scratch  r01 1/1 1/1  r02 1/1 1/1"])
+        self.assertEqual([call.args[0] for call in printed.call_args_list][1:], ["scratch  r01 1/1 1/1 own 0/0  r02 1/1 1/1 own 0/0"])
 
     def test_a_round_whose_training_was_cut_short_isnt_trained_again(self):
         with unittest.mock.patch.dict(os.environ, {"STUB_FAIL": "ft-scratch-r01"}), self.assertRaises(SystemExit) as stopped:
@@ -416,10 +416,54 @@ class FinetuneTest(unittest.TestCase):
         self.assertEqual(written["base"], {"model": "waldo-coding-3-r0003-merge-83c7752bd5bd"})
         self.assertEqual(written["stages"][0]["corpora"][0]["path"], os.path.abspath("rel/index/post-train/sft/python-programs-v8"))
 
+    # --data v1 trains coding-sft-1 to 3's TypeScript, Go and Rust sets in place of v2's, under names and a folder of its own,
+    # so the v2 rounds done are still found as done.
+    def test_v1s_data_trains_rounds_of_its_own(self):
+        base = "waldo-coding-3-r0003-merge-83c7752bd5bd"
+        argv = ["finetune.py", "train", base, "--rounds", "2", "--dir", self.dir, "--index", "/index"]
+        with unittest.mock.patch.dict(os.environ, {"HOME": self.tmp, "WALDO_JOIN_HOME": os.path.join(self.tmp, "join")}), \
+                unittest.mock.patch("builtins.print"):
+            for data in (["--data", "v1"], []):
+                with unittest.mock.patch.object(sys, "argv", argv + data):
+                    finetune.main()
+        self.assertEqual(self.trained(), [f"ft-{base}-v1-r01", f"ft-{base}-v1-r02", f"ft-{base}-r01", f"ft-{base}-r02"])
+        for folder, model, version in ((f"{base}-v1", f"ft-{base}-v1-r01", "v1"), (base, f"ft-{base}-r01", "v2")):
+            with open(os.path.join(self.dir, folder, f"{model}.yaml")) as file:
+                written = yaml.safe_load(file)
+            self.assertEqual(written["base"], {"model": base})
+            self.assertEqual([corpus["path"] for corpus in written["stages"][0]["corpora"]],
+                             ["/index/post-train/sft/python-programs-v8"] +
+                             [f"/index/post-train/sft/code-programs-{language}-{version}" for language in ("typescript", "go", "rust")])
+        with open(os.path.join(self.dir, f"{base}-v1", f"ft-{base}-v1-r02.yaml")) as file:
+            self.assertEqual(yaml.safe_load(file)["base"], {"model": f"ft-{base}-v1-r01"})
+        self.assertTrue(finetune.NAME.fullmatch(f"ft-{base}-v1-r09"))
+
+    # Per round, how many held-out TypeScript, Go and Rust answers were written in their own language, fenced as it: the
+    # rows without "(fence)", Python's and skipped ones aside.
+    def test_the_table_counts_answers_written_in_their_own_language(self):
+        home = os.path.join(self.dir, "b")
+        os.makedirs(home)
+        open(os.path.join(home, "ft-b-r01.yaml"), "w").close()
+        for name, (passed, scored) in zip(finetune.SETS, ((2, 5), (1, 2))):
+            with open(os.path.join(home, f"ft-b-r01.{name}.json"), "w") as file:
+                json.dump({"passed": passed, "scored": scored}, file)
+        with open(os.path.join(home, "ft-b-r01.held-out.txt"), "w") as file:
+            file.write("pass python     write a python script\n"
+                       "FAIL typescript (fence) write a typescript program\n"
+                       "FAIL go         write a go program\n"
+                       "pass rust       write a rust program\n"
+                       "skip rust       (no toolchain) write a rust program too\n"
+                       "FAIL python     (fence) write another python script\n"
+                       "python 1/2, typescript 0/1, go 0/1, rust 1/1\n2/5\n")
+        with unittest.mock.patch("builtins.print") as printed:
+            finetune.table(self.dir)
+        self.assertEqual(printed.call_args_list[-1].args[0], "b  r01 2/5 1/2 own 2/3")
+
     def test_a_base_waldo_cant_name_a_round_for_is_refused_first(self):
-        for base in ("Coding-3", "../escaped", "scores"):
+        for base, data in (("Coding-3", "v2"), ("../escaped", "v2"), ("scores", "v2"), ("b" * 57, "v1"),
+                           ("x-v1", "v2")):  # x-v1's rounds would be x's on v1's data
             with self.subTest(base), self.assertRaises(SystemExit):
-                finetune.train(base, 1, self.dir, "/index")
+                finetune.train(base, 9, self.dir, "/index", data)
         self.assertFalse(os.path.exists(self.dir))
 
     def test_one_model_is_scored_on_both_sets(self):

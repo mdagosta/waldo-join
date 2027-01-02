@@ -21,7 +21,15 @@ whose training was cut short is finished with `$WALDO model continue <model>`, t
 trained twice. A better base should level off sooner: the rounds it takes are part of the measure.
 
 `make finetune-score MODEL=<model>` scores any one model on both sets, a relay merge say, into
-`~/.waldo-join/baseline/finetune/scores/`.
+`~/.waldo-join/baseline/finetune/scores/`. `make finetune-table` shows, for each round, held-out passes,
+hello-and-counting's, and `own`: how many held-out TypeScript, Go and Rust answers were written in their own language
+(fenced as it, right or not).
+
+`DATA=v1` trains v1's TypeScript, Go and Rust sets (`gen_code_programs.py`'s) in place of v2's, as coding-sft-1 to 3
+did, with python-programs-v8 as before: rounds of their own, `ft-<base>-v1-r<nn>` in `<base>-v1/`. It's there because
+the recipe on v2's sets, from coding-3's final merge, scored 22 of 124 where coding-sft-3 on the same base scored 84,
+and answered Python to nearly every language: v1's sets tell whether v2's are why (finetune-v1-check, in plans.md on the
+plans branch).
 
 ## The data
 

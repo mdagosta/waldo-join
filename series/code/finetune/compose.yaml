@@ -1,7 +1,8 @@
 # The fine-tuning recipe for rung 0's code bases: one round of it, which finetune.py runs round after round from a base,
 # each round from the last one's model, and scores after each (README.md). The stage is coding-sft-1 to 3's (py-hello-waldo-v11's)
 # on the final data: python-programs-v8 and the generated TypeScript, Go and Rust sets, v2 (which holds v1's records).
-# finetune.py adds base (none for random init), and puts the index's directory before each corpus path.
+# finetune.py adds base (none for random init), puts the index's directory before each corpus path, and with --data v1
+# trains the generated sets' v1 in place of v2.
 kind: waldo-model-compose
 schema: 1
 interaction:

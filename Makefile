@@ -100,14 +100,15 @@ drift:
 # The fine-tuning recipe (series/code/finetune/README.md). On the Mac, with WALDO the --waldo build and WALDO_CONFIG the
 # baseline's home, which holds the base: make finetune BASE=<model, or scratch for random init> [ROUNDS=9], round after
 # round, each scored on the held-out and hello-and-counting prompts; a pass cut short goes on with the same command.
-# FINETUNE_INDEX names the index holding the data sets, if not waldito's local one. make finetune-table: every base's
+# FINETUNE_INDEX names the index holding the data sets, if not waldito's local one. DATA=v1 trains coding-sft-1 to 3's
+# TypeScript, Go and Rust sets in place of v2's, as rounds of their own (<base>-v1). make finetune-table: every base's
 # rounds. make finetune-score MODEL=<model>: one model on both sets, in FINETUNE/scores. make finetune-data: the
 # TypeScript, Go and Rust sets again, each program v2 added run, and their manifest-backed directories, in FINETUNE_DATA.
 FINETUNE ?= $(WALDO_JOIN_HOME)/baseline/finetune
 FINETUNE_DATA ?= $(WALDO_JOIN_HOME)/baseline/finetune-data
 ROUNDS ?= 9
 finetune:
-	$(PYTHON) series/code/finetune/finetune.py train $(BASE) --rounds $(ROUNDS) --dir $(FINETUNE) $(if $(FINETUNE_INDEX),--index $(FINETUNE_INDEX))
+	$(PYTHON) series/code/finetune/finetune.py train $(BASE) --rounds $(ROUNDS) --dir $(FINETUNE) $(if $(FINETUNE_INDEX),--index $(FINETUNE_INDEX)) $(if $(DATA),--data $(DATA))
 
 finetune-table:
 	$(PYTHON) series/code/finetune/finetune.py table --dir $(FINETUNE)
